@@ -173,6 +173,55 @@ def parse_memory_config(config) -> DeepSeekMemoryConfig:
     )
 
 
+def parse_native_memory_config(config) -> DeepSeekMemoryConfig:
+    """Parse the ``memt`` block from a route-C native DeepSeek-V4 shim config.
+
+    The converted backbone's ``config.json`` has ``model_type=deepseek_v4`` and
+    flat native fields (no ``backbone_configs`` wrapper), while the published
+    MemT ``config.json`` has ``model_type=memt_deepseek_v4`` and the memory
+    block under the same top-level ``memt`` key.  Route C keeps the memory
+    block in the shim so the plugin can mount its BF16 memory module on a
+    native, optionally quantized backbone without going through the MemT
+    model registry.
+    """
+    fields = config if isinstance(config, dict) else config.to_dict()
+    memory_config = fields.get("memt")
+    if not isinstance(memory_config, dict):
+        raise ValueError("Native DeepSeek-V4 route-C config has no 'memt' object")
+    validate_fixed_fields(
+        memory_config,
+        FIXED_DEEPSEEK_MEMORY_CONFIG,
+        section="deepseek.memt",
+        exact=True,
+        variable_fields=DEEPSEEK_MEMORY_SIZE_FIELDS,
+    )
+    hidden_size = fields.get("hidden_size")
+    if hidden_size is None:
+        backbone = fields.get("backbone_configs") or {}
+        hidden_size = backbone.get("hidden_size")
+    if type(hidden_size) is not int or hidden_size < 1:
+        raise ValueError("Native DeepSeek-V4 config needs a positive hidden_size")
+    num_attention_heads = fields.get("num_attention_heads")
+    if num_attention_heads is not None and (
+        memory_config["num_memory_heads"] != num_attention_heads
+        or memory_config["num_kv_heads"] != num_attention_heads
+    ):
+        raise ValueError("Flash memory heads must match the backbone attention heads")
+    return DeepSeekMemoryConfig(
+        hidden_size=hidden_size,
+        num_heads=memory_config["num_memory_heads"],
+        head_dim=memory_config["head_dim"],
+        q_rank=memory_config["q_rank"],
+        kv_rank=memory_config["kv_rank"],
+        kv_groups=memory_config["kv_groups"],
+        gate_rank=memory_config["gate_rank"],
+        norm_eps=memory_config["norm_eps"],
+        output_softcap=memory_config["output_gate_softcap_limit"],
+        chunk_tokens=memory_config["chunk_tokens"],
+        layers=tuple(memory_config["layers"]),
+    )
+
+
 def native_config_fields(config):
     """Return native backbone fields plus validated MemT memory metadata."""
     fields = normalize_hf_config(
