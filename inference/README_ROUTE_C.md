@@ -34,7 +34,16 @@ with `python -m sglang.launch_server` / `sglang serve`.
    `"memt"` block from `MemT-1.0-Flash/config.json` (keep
    `architectures=["DeepseekV4ForCausalLM"]`, `model_type="deepseek_v4"` and the
    original `quantization_config`), and symlink everything else from the
-   checkpoint.  Do not modify the original checkpoint.
+   checkpoint.  Do not modify the original checkpoint.  `tools/route_c_native_shim.py`
+   does this in one step (standard library only; `--copy` copies instead of
+   symlinking):
+
+   ```bash
+   python inference/tools/route_c_native_shim.py \
+     --native-model /models/DeepSeek-V4-Flash-0731 \
+     --memt-config /models/MemT-1.0-Flash/config.json \
+     --output-dir /models/route-c/model-ca
+   ```
 2. Create a memory directory containing **only** symlinks to
    `memt-00001-of-00002.safetensors` and `memt-00002-of-00002.safetensors`.
 3. Run:

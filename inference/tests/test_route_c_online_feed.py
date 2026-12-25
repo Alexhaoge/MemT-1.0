@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import pathlib
 import sys
 from types import SimpleNamespace
@@ -29,8 +30,12 @@ WORKSPACE = INFERENCE.parent.parent
 of = importlib.import_module("memt_sglang.route_c.online_feed")
 rc = importlib.import_module("tools.route_c_convert")
 
-REAL_MEMT_DIR = WORKSPACE / "MemT-1.0-Flash"  # optional, tests skip when absent
-REAL_V4_INDEX = WORKSPACE / "DeepSeek-V4-Flash" / "model.safetensors.index.json"
+REAL_MEMT_DIR = pathlib.Path(
+    os.environ.get("MEMT_REAL_MODEL_DIR", str(WORKSPACE / "MemT-1.0-Flash"))
+)  # optional, tests skip when absent
+REAL_V4_INDEX = pathlib.Path(
+    os.environ.get("MEMT_REFERENCE_MODEL_DIR", str(WORKSPACE / "DeepSeek-V4-Flash"))
+) / "model.safetensors.index.json"
 
 
 # --------------------------------------------------------------------------- #
