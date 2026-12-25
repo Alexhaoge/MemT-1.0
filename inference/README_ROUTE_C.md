@@ -144,3 +144,24 @@ loaded.
 See `memt-a5-adapt/notes/remote-route-c-integration.md` (C-a) and
 `memt-a5-adapt/notes/remote-cb.md` (C-b) for the full commands, logs and
 caveats.
+
+### Round 2: accuracy/performance and BF16 feasibility
+
+A second run on the same 8x Ascend 950DT node measured:
+
+* **C-a full-model accuracy vs native baseline** (8 prompts, greedy 32 tokens):
+  prompt ids 8/8 equal; greedy outputs fully equal on only 1/8 prompts; token
+  agreement 26.17%; input logprob rel L2 5.90%; output common-prefix logprob
+  rel L2 14.73% — **does not pass the POC-like thresholds** (logprob rel L2
+  < 5%, token agreement >= 99%) in the current configuration.
+* **C-a performance vs baseline**: short 0.793 -> 8.709 s, medium 2.226 ->
+  18.034 s, concurrency-4 aggregate 104.4 -> 3.664 tok/s (graphs disabled,
+  pure-torch memory ops, serial admission; not a production configuration).
+* **BF16 backbone**: full 43-layer BF16 + memory is estimated at 87.41 GiB/rank
+  and is **not feasible** on 8x96 GiB; a reduced 5-layer BF16 + memory run
+  **passed** as a feasibility check (load 3.68-4.07 s, 15 tensors / 1 layer,
+  `wo_a` BF16, shadow 0, max inject delta 1.368); a reduced-layer MXFP8 vs
+  BF16 comparison showed token agreement 34.375% and logprob rel L2 0.6866
+  (not a full-model accuracy result).
+
+Full numbers, method and boundaries: [docs/ascend_a5_eval_bf16.md](docs/ascend_a5_eval_bf16.md).

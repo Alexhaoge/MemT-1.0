@@ -19,6 +19,10 @@ Detailed route-C instructions, the environment reference and the verified
 C-a/C-b caveats live in [README_ROUTE_C.md](../README_ROUTE_C.md).  This page covers
 the shared constraints, the A/B profile and the validation record.
 
+Round-2 measurements (C-a full-model accuracy/performance vs baseline, BF16
+backbone feasibility and the reduced-layer MXFP8-vs-BF16 comparison) are
+recorded in [ascend_a5_eval_bf16.md](ascend_a5_eval_bf16.md).
+
 ## Route A/B: plugin-owned MemT model (eager BF16)
 
 `start_memt_flash_npu.sh` is the A5 profile of `start_memt_flash.sh`:
@@ -275,9 +279,14 @@ module only (not attention injection); see the internal
   CPU-tested (index-only mapping: 1585 source tensors -> 34223 backbone targets
   + 300 memory tensors, 100% coverage of the public weight-only namespace) but
   the converted backbone has not been run on A5.
-* **Accuracy / quality of the low-precision paths** (C-a official backbone,
-  C-b online MXFP8): no logprob/LoCoMo/MemoryAgentBench evaluation was run;
-  the records only prove loading, mounting, memory read/write and injection.
+* **Accuracy / quality.** Round 2 measured C-a (official backbone + BF16
+  memory) against the native baseline and it did **not** pass the POC-like
+  thresholds in the current configuration (input logprob rel L2 5.90%, output
+  common-prefix 14.73%, token agreement 26.17%); see
+  [ascend_a5_eval_bf16.md](ascend_a5_eval_bf16.md).  C-b full-model
+  accuracy/performance was not measured; the reduced-layer MXFP8-vs-BF16
+  comparison is a feasibility check only.  No LoCoMo/MemoryAgentBench
+  evaluation was run.
 * Production control plane, graph capture, concurrency, multi-session and
   cross-rank state; performance on A5.
 
