@@ -297,6 +297,13 @@ def prepare(argv):
                 for a in engine
             ):
                 engine.extend(["--attention-backend", "dsv4"])
+            if not any(
+                a == "--kv-cache-dtype" or a.startswith("--kv-cache-dtype=")
+                for a in engine
+            ):
+                # SGLang resolves Flash's "auto" KV dtype to fp8_e4m3; the A5
+                # BF16 rollout requires bfloat16/auto as an explicit BF16 input.
+                engine.extend(["--kv-cache-dtype", "bfloat16"])
     if model == "memt-pro" and not any(
         value == "--mamba-ssm-dtype" or value.startswith("--mamba-ssm-dtype=")
         for value in rest
@@ -603,8 +610,19 @@ def main(argv=None):
     from memt_sglang.runtime.http import install_http
 
     args = prepare_server_args(engine)
-    resolve_mhc_prewarm(identity["model"], args.chunked_prefill_size)
+    from memt_sglang.validation import _arg
+
+    resolve_mhc_prewarm(identity["model"], _arg(args, "chunked_prefill_size"))
+    # sync_graph_config only mutates the raw cuda_graph_config dict; it must
+    # run before resolve_once(), after which ServerArgs fields are read-only.
     sync_graph_config(args)
+    # SGLang 1.0 leaves construction unresolved: defaults (max_prefill_tokens,
+    # attention backend, page size, ...) are decided by resolve_once(), which
+    # Engine._launch_subprocesses would otherwise call only after our checks.
+    # Resolve here through the dependency's own pipeline; Engine's second call
+    # is a documented no-op (idempotent on _resolution_finished).  This also
+    # requires a real accelerator (or explicit --device cpu), matching serving.
+    args.resolve_once()
     validate_server_args(
         args,
         identity["model"],
@@ -635,7 +653,7 @@ def main(argv=None):
         "torch": metadata.version("torch"),
         "transformers": metadata.version("transformers"),
     }
-    identity["max_prefill_tokens"] = args.max_prefill_tokens
+    identity["max_prefill_tokens"] = _arg(args, "max_prefill_tokens")
     from transformers import AutoTokenizer
 
     from memt_sglang.models.common.snapshot_identity import snapshot_identity
@@ -660,9 +678,7 @@ def main(argv=None):
     # SGLang 1.0: --dp-size counts model replicas and --attn-dp-size counts
     # attention DP groups inside the TP group.  MemT's HTTP control plane is
     # per scheduler, so it needs the product (num_dp_ranks), not args.dp_size.
-    num_dp_ranks = (
-        getattr(args, "dp_size", 1) * getattr(args, "attn_dp_size", 1)
-    )
+    num_dp_ranks = _arg(args, "dp_size", 1) * _arg(args, "attn_dp_size", 1)
     install_http(http_server, identity, dp_size=num_dp_ranks)
     try:
         # 0.5.16 Engine forwards the scheduler callback through its DP controller.
