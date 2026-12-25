@@ -36,6 +36,7 @@ ATTN_DP_SIZE="${MEMT_ROUTE_C_ATTN_DP_SIZE:-$TP_SIZE}"
 MEM_FRAC="${MEMT_ROUTE_C_MEM_FRACTION:-0.60}"
 MAX_RUNNING="${MEMT_ROUTE_C_MAX_RUNNING:-8}"
 QUANTIZATION="${MEMT_ROUTE_C_QUANTIZATION:-fp8}"   # C-a native: fp8 (from config); C-b: mxfp8
+TOKENIZER_PATH="${MEMT_ROUTE_C_TOKENIZER_PATH:-}" # C-b shim: official 0731 tokenizer (shim lacks modeling_memt.py)
 
 export ASCEND_USE_FIA=1
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
@@ -81,6 +82,9 @@ export MEMT_ROUTE_C_EVIDENCE="${MEMT_ROUTE_C_EVIDENCE:-1}"
 export MEMT_ROUTE_C_EVIDENCE_DIR="${MEMT_ROUTE_C_EVIDENCE_DIR:-${MEMT_ROUTE_C_MODEL%/}/../route_c_evidence}"
 export MEMT_ROUTE_C_MAX_SESSIONS="${MEMT_ROUTE_C_MAX_SESSIONS:-1}"
 export MEMT_ROUTE_C_MAX_COMMITS="${MEMT_ROUTE_C_MAX_COMMITS:-1}"
+# online feed installs memory on the first forward (after MXFP8 post-process);
+# see README_ROUTE_C.md.  native/C-a keeps the immediate install.
+export MEMT_ROUTE_C_DEFER_INSTALL="${MEMT_ROUTE_C_DEFER_INSTALL:-$([ "$MEMT_ROUTE_C_FEED" = online ] && echo 1 || echo 0)}"
 export MEMT_MEMORY_OPS="${MEMT_MEMORY_OPS:-torch}"
 export MEMT_EXPERIMENT_PREFILL_GRAPH=0
 export MEMT_EXPERIMENT_DECODE_GRAPH=0
@@ -92,6 +96,7 @@ export MEMT_EXPERIMENT_METADATA_CACHE=1
 cd /sgl-workspace/sglang
 exec python -m sglang.launch_server \
   --model-path "$MEMT_ROUTE_C_MODEL" \
+  ${TOKENIZER_PATH:+--tokenizer-path "$TOKENIZER_PATH"} \
   --host "${MEMT_ROUTE_C_HOST:-0.0.0.0}" --port "$PORT" \
   --trust-remote-code \
   --page-size 128 \

@@ -103,6 +103,8 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4):
         self._route_c_memory_installed = False
         self._route_c_installation = None
         self._route_c_feed = os.environ.get("MEMT_ROUTE_C_FEED", "native").strip().lower()
+        self._route_c_pending_memory = None
+        self._route_c_defer_install = False
 
     # -- weights -------------------------------------------------------------
     def load_weights(self, weights, is_nextn=False):
@@ -138,8 +140,62 @@ class DeepseekV4ForCausalLM(NativeDeepseekV4):
                 f"layers {missing}; wo_a is quantized but no BF16 shadow is available"
             )
         self._route_c_wo_a_bf16 = capture.shadows
-        self._route_c_install_memory(memory_tensors=memory_tensors)
+        # C-b online MXFP8 needs a BF16 -> MXFP8 post-load pass over every
+        # expert.  Installing the 6.7 GiB BF16 memory weights and the FP32
+        # StatePool before that pass leaves the 96 GiB A5 cards with no room
+        # for the quantizer's temporary tensors.  Defer the memory install to
+        # the first forward, after the loader has finished post-processing and
+        # released the BF16 expert storage.  Native (C-a) keeps the original
+        # immediate install path.
+        self._route_c_defer_install = (
+            self._route_c_feed == "online"
+            and os.environ.get("MEMT_ROUTE_C_DEFER_INSTALL", "1").strip().lower()
+            not in ("0", "false", "no")
+        )
+        if self._route_c_defer_install:
+            self._route_c_pending_memory = memory_tensors
+            _log(
+                "DEFERRED memory install until first forward (online feed; "
+                "memory_tensors=%s)",
+                None if memory_tensors is None else len(memory_tensors),
+            )
+        else:
+            self._route_c_install_memory(memory_tensors=memory_tensors)
         return result
+
+    # -- forward -------------------------------------------------------------
+    def forward(
+        self,
+        input_ids,
+        positions,
+        forward_batch,
+        input_embeds=None,
+        pp_proxy_tensors=None,
+    ):
+        if (
+            not self._route_c_memory_installed
+            and self._route_c_pending_memory is not None
+        ):
+            memory_tensors = self._route_c_pending_memory
+            self._route_c_pending_memory = None
+            self._route_c_install_memory(memory_tensors=memory_tensors)
+            # install_native_memory has replaced self.forward with the
+            # runtime-bracketed wrapper; dispatch through it so the first
+            # forward is also inside MemoryRuntime.begin/finish.
+            return self.forward(
+                input_ids,
+                positions,
+                forward_batch,
+                input_embeds=input_embeds,
+                pp_proxy_tensors=pp_proxy_tensors,
+            )
+        return super().forward(
+            input_ids,
+            positions,
+            forward_batch,
+            input_embeds=input_embeds,
+            pp_proxy_tensors=pp_proxy_tensors,
+        )
 
     # -- memory installation -------------------------------------------------
     def _route_c_install_memory(self, memory_tensors=None):
