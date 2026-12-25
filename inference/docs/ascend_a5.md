@@ -167,17 +167,75 @@ reuse an existing `StatePool`/`MemoryRuntime`.
 `load_memory_bundle()`, `build_memory_blocks()` and `load_memory_into_blocks()`
 are exported separately for offline validation.
 
-<!-- ROUTE-C-LAUNCH -->
+### 3. Run with the route-C external model package
+
+Route C does not start through `memt_sglang.launch`; it runs the stock SGLang
+server and swaps in one thin model subclass through SGLang's external model
+package mechanism.  With
+`SGLANG_EXTERNAL_MODEL_PACKAGE=memt_sglang.route_c.models`, SGLang registers
+`memt_sglang.route_c.models.deepseek_v4.DeepseekV4ForCausalLM` under the
+architecture name `DeepseekV4ForCausalLM`.  The subclass keeps the native
+backbone construction, quantized kernels and forward untouched and only
+extends `load_weights`: after the native strict load it installs the BF16
+memory blocks, hooks, FP32 `StatePool` and `MemoryRuntime`
+(`install_native_memory`).
+
+Two modes share the class:
+
+* **C-a: native low-precision backbone + MemT memory.**  The model path is a
+  config shim of a native DeepSeek-V4 checkpoint (for example the official
+  `DeepSeek-V4-Flash-0731` with its FP8 dense + packed FP4 expert weights) whose
+  `config.json` carries the `memt` block, and the memory tensors come from a
+  directory holding only the MemT `memt-*.safetensors` shards
+  (`MEMT_ROUTE_C_MEMORY_DIR`).  On A5 the native loader converts the
+  checkpoint's `wo_a` to MXFP8, so the subclass intercepts the original FP8
+  `wo_a.weight` / `wo_a.weight_scale_inv` pair while the stream passes through
+  `super().load_weights`, dequantizes it once into a BF16 shadow and attaches
+  it to the memory layer's attention as `memt_wo_a_bf16`.  The native quantized
+  `wo_a` still runs the attention projection; only the memory read projection
+  (`wo_a(read)` in front of `wo_b`) uses the shadow.  This is an engineering
+  configuration: the official backbone weights are not MemT's trained
+  backbone, so it validates the memory mounting/injection path, not MemT
+  quality.
+* **C-b: MemT-1.0-Flash backbone, mapped and quantized online.**  With
+  `MEMT_ROUTE_C_FEED=online` the subclass feeds SGLang's weight stream through
+  `memt_sglang.route_c.online_feed.feed(weights, config)`: MemT HF names are
+  translated to the public native DeepSeek-V4 namespace on the fly (fused
+  experts are split, no intermediate checkpoint on disk) and the 300
+  `*.self_attn.memt.*` tensors are collected for the memory blocks.  Launching
+  the model path as a MemT-1.0-Flash config shim with `--quantization mxfp8`
+  lets the native loader quantize the BF16 backbone at load time; `wo_a` stays
+  BF16 under that configuration, so no shadow is needed.
+
+Environment variables read by the route-C model:
+
+| Variable | Purpose |
+| --- | --- |
+| `SGLANG_EXTERNAL_MODEL_PACKAGE=memt_sglang.route_c.models` | register the route-C `DeepseekV4ForCausalLM` (required) |
+| `MEMT_ROUTE_C_CONFIG` | path to a JSON with the MemT `memt` block (the MemT `config.json` or the route-C shim); optional when the model's `config.json` already carries `memt` |
+| `MEMT_ROUTE_C_MEMORY_DIR` | C-a: directory with only `memt*.safetensors` (and optionally `memt.safetensors.index.json`) |
+| `MEMT_ROUTE_C_FEED=online` | C-b: translate the MemT HF weight stream online; default `native` (model path already in native names) |
+| `MEMT_ROUTE_C_MAX_SESSIONS`, `MEMT_ROUTE_C_MAX_COMMITS` | `StatePool` slot counts (default 1 / 1) |
+| `MEMT_ROUTE_C_AUTO_SESSION` | verification-only single-rank auto session runtime (commit auto-publish, query); not the production MemT control plane |
+| `MEMT_ROUTE_C_EVIDENCE=1`, `MEMT_ROUTE_C_EVIDENCE_DIR` | verification-only JSONL evidence of install / plan / per-layer read / residual |
+
+<!-- C-A-LAUNCH-COMMAND -->
 
 ### 4. Invariants
 
 These are enforced in code, not just documented:
 
-* **`wo_a` stays BF16.** `install_native_memory` checks
-  `attn.wo_a.weight.dtype == torch.bfloat16` on the first memory layer and
-  raises `ValueError("Route C requires attn.wo_a.weight to stay BF16 ...")`
-  otherwise.  For online quantization keep `SGLANG_OPT_FP8_WO_A_GEMM=False`; for
-  offline quantization exclude `wo_a` in the quantization description.
+* **The memory read projection is BF16.**  For every memory layer the adapter
+  needs either a BF16 `attn.wo_a.weight`, or a BF16 shadow passed as
+  `wo_a_bf16={layer: tensor}` (shape `[n_local_groups * o_lora_rank,
+  n_heads * head_dim // n_local_groups]`).  Without both it raises
+  `ValueError("Route C requires attn.wo_a.weight to stay BF16 ...")`.
+  The route-C model subclass builds the shadow for a quantized native
+  backbone (C-a) and registers it as `attn.memt_wo_a_bf16`; the hook uses it
+  for `wo_a(read)` and leaves the native quantized `wo_a` for attention.
+  For online quantization keep `SGLANG_OPT_FP8_WO_A_GEMM=False` (with
+  `--quantization mxfp8` the loader keeps `wo_a` BF16 anyway); for offline
+  quantization exclude `wo_a` in the description.
 * **Memory weights are BF16 and complete.**  The bundle loader accepts only
   `*.self_attn.memt.*` keys and rejects non-memory keys, duplicates, missing or
   unexpected tensors, and dtype/shape mismatches (no silent cast).  Loading is
@@ -188,8 +246,10 @@ These are enforced in code, not just documented:
 * **Eager only.**  Route C relies on the plugin's `DeepSeekMemoryHooks`, which
   have no NPU graph path.  Keep `MEMT_EXPERIMENT_*GRAPH=0`; the A5 launcher
   refuses graph/overlap switches anyway.
-* **Attention TP is 1 for the first cut.**  The hook does not shard memory
-  heads; the memory weights are replicated on every rank that runs attention.
+* **Attention TP is 1.**  The adapter rejects any memory layer whose
+  attention reports `attn_tp_size != 1` (launch with
+  `--attn-dp-size == --tp-size`); the hook does not shard memory heads, so the
+  memory weights are replicated on every rank that runs attention.
 * **No double wrapping.**  Calling `install_native_memory` twice on the same
   model raises `RuntimeError`.
 * **Native loading order.**  Install after the native model has finished
@@ -243,15 +303,24 @@ Steps 7-8 require the target hardware and are reported separately.
   `StatePool`/`MemoryRuntime` and wraps `model.forward`, but the MemT HTTP
   control routes (`/sessions`, commit/query/export) are installed by the
   plugin's `memt_sglang.runtime.http` / `runtime.hooks` for the plugin-owned
-  model.  Using route C through SGLang's native server requires wiring the same
-  control plane to this runtime (or using the validated route-C launch wrapper).
+  model.  Route C through SGLang's native server has no production control
+  plane yet.  The verification-only `AutoSessionRuntime`
+  (`MEMT_ROUTE_C_AUTO_SESSION`) accepts `memt|<session>|<op>|<nonce>` rids on
+  the normal `/generate` endpoint and auto-publishes single-shot commits so a
+  single rank can test commit -> query; it has no leases, snapshots, export or
+  cross-rank state and must not be treated as the production protocol.
 * **Performance.**  Memory read/write uses the pure PyTorch reference
   implementation; the A5 route is a correctness bring-up, not a throughput
   result.  Backbone kernels are the native SGLang/NPU ones.
-* **Quantization.**  The converter emits BF16/FP32/INT32 weights only.  Quantize
-  the `backbone/` afterwards with the platform toolchain (for example
-  modelslim), keeping `wo_a` (and compressor/indexer/gate/mHC/sinks/memory)
-  out of the quantized set.
+* **Quantization.**  The offline converter emits BF16/FP32/INT32 weights only.
+  Two low-precision options exist: quantize the converted `backbone/`
+  afterwards with the platform toolchain (for example modelslim), keeping
+  `wo_a` (and compressor/indexer/gate/mHC/sinks/memory) out of the quantized
+  set; or C-b, loading the MemT checkpoint stream directly with
+  `--quantization mxfp8` (online load-time quantization, `wo_a` stays BF16).
+  A native low-precision backbone (official FP8/FP4 checkpoint) can be used
+  with the BF16 `wo_a` shadow as described for C-a, but that backbone is not
+  MemT's trained one.
 * **Attention fusion path.**  Verify on the target SGLang version that the NPU
   attention path does not bypass the `wo_b` module the hook is attached to;
   the CPU tests prove the hook math on a duck-typed attention module only.
