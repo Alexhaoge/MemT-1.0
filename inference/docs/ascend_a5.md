@@ -13,10 +13,10 @@ injection points:
 | Route | Backbone | Memory weights | Launch | Status |
 | --- | --- | --- | --- | --- |
 | A/B (plugin-owned model) | MemT-1.0-Flash BF16, loaded by the plugin's `MemTDeepseekV4ForCausalLM` | BF16 blocks, device-neutral eager torch reference ops | `start_memt_flash_npu.sh` | A5 eager BF16 profile; CPU-tested only |
-| C (native backbone + memory adapter) | SGLang's native `DeepseekV4ForCausalLM`: low-precision native checkpoint (C-a) or the MemT BF16 checkpoint mapped online (C-b) | BF16 blocks, eager torch reference ops | `start_memt_route_c_npu.sh` (C-a), see [README_ROUTE_C.md](../README_ROUTE_C.md) | **C-a verified on 8x Ascend 950DT**; C-b and the converted `backbone/` not yet run on NPU |
+| C (native backbone + memory adapter) | SGLang's native `DeepseekV4ForCausalLM`: low-precision native checkpoint (C-a) or the MemT BF16 checkpoint mapped online (C-b) | BF16 blocks, eager torch reference ops | `start_memt_route_c_npu.sh`, see [README_ROUTE_C.md](../README_ROUTE_C.md) | **C-a and C-b verified on 8x Ascend 950DT** (mechanism); converted `backbone/` not yet run on NPU |
 
-Detailed route-C instructions, the environment reference and the verified C-a
-caveats live in [README_ROUTE_C.md](../README_ROUTE_C.md).  This page covers
+Detailed route-C instructions, the environment reference and the verified
+C-a/C-b caveats live in [README_ROUTE_C.md](../README_ROUTE_C.md).  This page covers
 the shared constraints, the A/B profile and the validation record.
 
 ## Route A/B: plugin-owned MemT model (eager BF16)
@@ -73,7 +73,7 @@ Two low-precision modes and one offline path are described in
 | Mode | Backbone | Memory source | Status |
 | --- | --- | --- | --- |
 | C-a | official native checkpoint + config shim (`memt` block), e.g. DeepSeek-V4-Flash-0731 FP8 dense + FP4 experts, `--quantization fp8` | directory holding only the `memt-*.safetensors` shards | **verified on 8x Ascend 950DT (2026-12-26)** |
-| C-b | MemT-1.0-Flash BF16 checkpoint streamed in place, `MEMT_ROUTE_C_FEED=online`, `--quantization mxfp8` | 300 memory tensors split out of the same stream | CPU-tested only (not yet run on NPU) |
+| C-b | MemT-1.0-Flash BF16 checkpoint streamed in place, `MEMT_ROUTE_C_FEED=online`, `--quantization mxfp8` | 300 memory tensors split out of the same stream | **verified on 8x Ascend 950DT (2026-12-26; mechanism only)** |
 | converted `backbone/` | `tools/route_c_convert.py` output (34223 native-named tensors + config shim) | `memory/` bundle | converter CPU-tested; end-to-end not yet run on NPU |
 
 Tools:
@@ -85,8 +85,10 @@ Tools:
   native `config.json` + the MemT `memt` block, with every other native
   checkpoint entry linked (or copied with `--copy`) into the shim directory.
   Standard library only.
-* `inference/start_memt_route_c_npu.sh` — the C-a launch profile (A5 recipe,
-  route-C environment variables, `MEMT_ROUTE_C_FEED=native`).
+* `inference/start_memt_route_c_npu.sh` — the A5 launch profile (A5 recipe,
+  route-C environment variables; `MEMT_ROUTE_C_FEED=native` for C-a, `online`
+  for C-b; `MEMT_ROUTE_C_TOKENIZER_PATH` passes `--tokenizer-path` for the C-b
+  shim; `MEMT_ROUTE_C_DEFER_INSTALL` defaults to 1 only for the online feed).
 * `inference/memt_sglang/route_c/` — `adapter` (strict memory loading, mount,
   hooks, StatePool), `models` (SGLang external model package), `wo_a` (BF16
   shadow capture/dequantization), `online_feed` (C-b name mapping),
@@ -127,6 +129,14 @@ Tools:
   loading its weights and before the first forward.  Do not feed the converted
   `backbone/` weights to the plugin's HF weight-norm rewrite; they are already
   in native names.
+* **Deferred install for online MXFP8.**  For `MEMT_ROUTE_C_FEED=online` the
+  wrapper defaults `MEMT_ROUTE_C_DEFER_INSTALL=1`: `load_weights` only keeps
+  the 300 memory tensors and the first `forward` calls `install_native_memory`
+  before dispatching through the bracketed wrapper.  This lets SGLang's
+  `DefaultModelLoader.postprocess_weights` quantize the BF16 staging weights
+  (online MXFP8) before the 6.72 GiB memory weights + 2.5 GiB FP32 StatePool
+  occupy HBM; installing at the end of `load_weights` OOM'd a 96 GiB A5 die at
+  90.63 GiB allocated.  C-a (native feed) keeps the immediate install.
 
 ## Tests
 
@@ -152,15 +162,18 @@ uses a synthetic checkpoint and requires no real weights.
 
 ## Validation record on Ascend 950 (2026-12-26)
 
-Environment of the recorded run: one node with 8x Ascend 950DT (96 GiB HBM per
+Environment of the recorded runs: one node with 8x Ascend 950DT (96 GiB HBM per
 card), CANN 9.3.0.P250, `torch 2.13.0+cpu`, `torch_npu 2.13.0.post1`, Python
 3.12.16, SGLang `1.0.2.dev826+g85f2e2f55` (the Ascend image
 `lmsysorg/sglang:cann9.3.0.P250-950-20261224`), 384 host CPUs, 1.3 TB host RAM.
-`--tp-size 8 --attn-dp-size 8 --enable-dp-lm-head --moe-a2a-backend ascend_ops
---quantization fp8`, graphs disabled, `MEMT_MEMORY_OPS=torch` (eager torch
-memory ops).  Full commands, logs and the evidence JSONL are kept in the
-internal delivery notes (`memt-a5-adapt/notes/remote-route-c-integration.md`,
-`memt-a5-adapt/artifacts/route-c-ca-a5-69/`).
+Both runs used `--tp-size 8 --attn-dp-size 8 --enable-dp-lm-head
+--moe-a2a-backend ascend_ops`, graphs disabled and `MEMT_MEMORY_OPS=torch`
+(eager torch memory ops); C-a used `--quantization fp8` with the official
+checkpoint and C-b used `--quantization mxfp8` over the MemT BF16 checkpoint.
+Full commands, logs and the evidence JSONL are kept in the internal delivery
+notes (`memt-a5-adapt/docs/35-route-c-a5-validation.md`,
+`memt-a5-adapt/notes/remote-route-c-integration.md`, `remote-cb.md`; artifacts
+`memt-a5-adapt/artifacts/route-c-ca-a5-69/` and `route-c-cb-a5-69/`).
 
 **C-a: official DeepSeek-V4-Flash-0731 backbone (FP8 dense + FP4 experts,
 48 shards) + the 300 BF16 memory tensors of MemT-1.0-Flash — PASS.**
@@ -194,6 +207,58 @@ internal delivery notes (`memt-a5-adapt/notes/remote-route-c-integration.md`,
   graph), and non-MemT / zero-state forwards had exactly zero memory delta —
   this is not an accuracy claim.
 
+**C-b: MemT-1.0-Flash BF16 backbone read in place, mapped online to native
+names, quantized at load time with `--quantization mxfp8`, plus the same 300
+BF16 memory tensors — PASS (mechanism).**
+
+* Launch profile: the converter's native shim config for MemT-1.0-Flash
+  (`architectures=["DeepseekV4ForCausalLM"]`, `model_type=deepseek_v4`,
+  top-level `memt`, no `quantization_config`, `expert_dtype=bf16`) with
+  shard/index/tokenizer symlinks into the MemT checkpoint;
+  `MEMT_ROUTE_C_FEED=online`, `--quantization mxfp8`,
+  `SGLANG_DSV4_FP4_EXPERTS=0`, `SGLANG_DSV4_FP4_DEQUANT=0`,
+  `SGLANG_OPT_FP8_WO_A_GEMM=False`, `SGLANG_OPT_FUSE_WQA_WKV=0`,
+  `--moe-runner-backend auto`, `--mem-fraction-static 0.60`,
+  `--max-running-requests 8`.
+* Tokenizer: the MemT `tokenizer_config.json` declares the custom
+  `MemTDeepseekTokenizer` through `auto_map: modeling_memt.MemTDeepseekTokenizer`
+  (remote code not present in the shim), so the first launch failed in
+  `init_tokenizer` with `OSError ... modeling_memt.py` before any weight load.
+  Passing `--tokenizer-path /models/DeepSeek-V4-Flash-0731` (same 129280-token
+  vocab) fixed it; the generic script passes it when
+  `MEMT_ROUTE_C_TOKENIZER_PATH` is set.  C-b used the official 0731 tokenizer,
+  not the MemT custom tokenizer class.
+* HBM: installing the 6.72 GiB memory weights + 2.5 GiB FP32 StatePool at the
+  end of `load_weights` (before `DefaultModelLoader.postprocess_weights`) left
+  a 96 GiB A5 die at 90.63 GiB allocated and OOM'd inside
+  `NPUMXFP8OnlineMoEMethod` (`npu_format_cast`, 512 MiB request).  For
+  `MEMT_ROUTE_C_FEED=online` the wrapper now defaults
+  `MEMT_ROUTE_C_DEFER_INSTALL=1`: `load_weights` only keeps the 300 memory
+  tensors and the first `forward` calls `install_native_memory` before
+  dispatching through the bracketed wrapper.  C-a keeps the immediate install.
+* With the fix: weight load + online mapping + MXFP8 post-processing took
+  ~24.5 s; all 8 ranks log `DEFERRED memory install until first forward
+  (online feed; memory_tensors=300)` and then `INSTALLED memory tensors=300
+  layers=20 wo_a_dtype=torch.bfloat16 shadow=None(0 layers, None)
+  use_npu_arch35_mxfp8_wo_a=False quant_config=mxfp8
+  runtime=AutoSessionRuntime pool_bytes=2684354560 device=npu:0..7`.  HBM after
+  install was ~74 GiB/card; the server became ready at 04:56:43 and served.
+* r0 evidence (1707 lines): `mem_read` 360, non-zero 260 (max 7.59375);
+  `inject` 620, non-zero delta 260 (max delta 6.904296875); all finite.
+  Ranks 1-7: zero memory delta (requests routed to DP rank 0).  r7's `install`
+  evidence line is missing because the evidence directory was cleaned between
+  its first forward and later traffic; the server log still has its `npu:7`
+  INSTALLED line and r7's later events are present (zero delta).
+* Requests: `q0` `[320,62,80,5809]` identical to a plain stock request (ids and
+  per-token logprobs, max diff 0.0); `commit:16` auto-published; `q1`
+  `[201,1718,5333,1018]` (max logprob diff 1.755); a second commit changed the
+  logprobs again (max diff 0.805 vs q1; ids unchanged).
+* Boundaries: mechanism only — no accuracy/quality evaluation of the online
+  MXFP8 path; single session and short prompts; one successful run after two
+  failed launches (tokenizer path, then OOM); verification-only
+  `AutoSessionRuntime`; only DP rank 0 hit; graphs disabled;
+  `MEMT_MEMORY_OPS=torch`.
+
 **Memory block NPU smoke (eager torch fallback) — PASS.**  On the same node,
 one `DeepSeekMemoryBlock` (layer 4, real BF16 weights loaded from the MemT
 shards) ran commit / query / multi-sample packed forward on `npu:0` with
@@ -206,15 +271,15 @@ module only (not attention injection); see the internal
 
 **Not verified yet / pending:**
 
-* **C-b** (MemT-1.0-Flash BF16 checkpoint streamed through `online_feed` with
-  `--quantization mxfp8`): CPU tests and real-index parity only; not yet
-  started on NPU (waiting for the full checkpoint copy at the time of writing).
 * **Converted MemT `backbone/`** end-to-end on NPU: the offline converter is
   CPU-tested (index-only mapping: 1585 source tensors -> 34223 backbone targets
   + 300 memory tensors, 100% coverage of the public weight-only namespace) but
   the converted backbone has not been run on A5.
+* **Accuracy / quality of the low-precision paths** (C-a official backbone,
+  C-b online MXFP8): no logprob/LoCoMo/MemoryAgentBench evaluation was run;
+  the records only prove loading, mounting, memory read/write and injection.
 * Production control plane, graph capture, concurrency, multi-session and
-  cross-rank state; MemT accuracy/quality evaluation on A5; performance.
+  cross-rank state; performance on A5.
 
 ## Known limitations
 
@@ -241,12 +306,14 @@ module only (not attention injection); see the internal
   `wo_a` (and compressor/indexer/gate/mHC/sinks/memory) out of the quantized
   set; or C-b, loading the MemT checkpoint stream directly with
   `--quantization mxfp8` (online load-time quantization, `wo_a` stays BF16).
+  C-b has been run on 8x Ascend 950DT (mechanism only; no accuracy evaluation).
   A native low-precision backbone (official FP8/FP4 checkpoint) can be used
   with the BF16 `wo_a` shadow as described for C-a, but that backbone is not
   MemT's trained one.
-* **Attention fusion path.**  The C-a run proves the `wo_b` hook fires on the
-  A5 DP8 path for the official checkpoint.  Any different attention backend,
-  fusion setting or SGLang version should re-check that the injection still
-  lands in front of `wo_b` (evidence: `inject.delta_absmax > 0`).
+* **Attention fusion path.**  The C-a and C-b runs prove the `wo_b` hook fires
+  on the A5 DP8 path (official FP8/FP4 checkpoint and the online-MXFP8 MemT
+  checkpoint).  Any different attention backend, fusion setting or SGLang
+  version should re-check that the injection still lands in front of `wo_b`
+  (evidence: `inject.delta_absmax > 0`).
 * **Single node.**  The A5 bring-up targets one Ascend 950 node; multi-node and
   disaggregated serving are untested.
