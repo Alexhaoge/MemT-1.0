@@ -91,8 +91,12 @@ class FlashPrefillIntent:
 
 def prefill_identity(intent, resolved_prefill):
     """Report native resolution honestly; never re-enable or claim GPU success."""
-    resolved_tokens = tuple(resolved_prefill.bs or ())
-    resolved_backend = resolved_prefill.backend
+    if isinstance(resolved_prefill, dict):
+        resolved_tokens = tuple(resolved_prefill.get("bs") or ())
+        resolved_backend = resolved_prefill.get("backend")
+    else:
+        resolved_tokens = tuple(resolved_prefill.bs or ())
+        resolved_backend = resolved_prefill.backend
     requested = intent.requested_backend == "breakable"
     if not requested:
         status = "not_requested"
@@ -419,10 +423,14 @@ def validate_capture_request(args, intent, *, native_validator=None):
     and numerical qualification remain real experiments, not static promises.
     """
     _check_capture_scope(args, intent)
-    phase = args.cuda_graph_config.prefill
+    _cfg = args.cuda_graph_config
+    phase = _cfg["prefill"] if isinstance(_cfg, dict) else _cfg.prefill
     locks = getattr(args, "_cuda_graph_config_locked", set())
-    if (phase.backend != "breakable" or tuple(phase.bs or ()) != intent.capture_tokens
-        or phase.max_bs != max(intent.capture_tokens)
+    _pb = phase["backend"] if isinstance(phase, dict) else phase.backend
+    _pbs = tuple(phase["bs"] or ()) if isinstance(phase, dict) else tuple(phase.bs or ())
+    _pmax = phase["max_bs"] if isinstance(phase, dict) else phase.max_bs
+    if (_pb != "breakable" or _pbs != intent.capture_tokens
+        or _pmax != max(intent.capture_tokens)
         or not {( "prefill", k) for k in ("backend", "bs", "max_bs")} <= locks):
         raise ValueError("Flash requested/resolved capture config or locks differ")
     if native_validator is None:
@@ -430,9 +438,14 @@ def validate_capture_request(args, intent, *, native_validator=None):
         native_validator = audited_native_validator(inspect.getsource(method), method.__globals__)
     private = copy(args)
     private.cuda_graph_config = copy(args.cuda_graph_config)
-    private.cuda_graph_config.prefill = copy(phase)
+    if isinstance(private.cuda_graph_config, dict):
+        private.cuda_graph_config["prefill"] = copy(phase)
+    else:
+        private.cuda_graph_config.prefill = copy(phase)
     native_validator(private)
-    if private.cuda_graph_config.prefill.backend != "breakable":
+    _pcfg = private.cuda_graph_config
+    _pfin = _pcfg["prefill"] if isinstance(_pcfg, dict) else _pcfg.prefill
+    if (_pfin["backend"] if isinstance(_pfin, dict) else _pfin.backend) != "breakable":
         raise ValueError("Remaining native prefill compatibility veto")
     return {**prefill_identity(intent, phase), "status": "capture_attempt_permitted",
             "relaxed_native_rules": sorted(_EXPERIMENT_RULES),

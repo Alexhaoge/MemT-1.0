@@ -18,7 +18,6 @@ REQUIRED_SERVER_VALUES = {
     "attn_cp_size": 1,
     "dcp_size": 1,
     "tokenizer_worker_num": 1,
-    "nnodes": 1,
     "quantization": None,
     "speculative_algorithm": None,
     "disaggregation_mode": "null",
@@ -36,7 +35,6 @@ DISALLOWED_SERVER_FLAGS = (
     "encoder_only",
     "language_only",
     "is_embedding",
-    "smg_grpc_mode",
     "grpc_mode",
     "skip_tokenizer_init",
     "enable_dp_lm_head",
@@ -188,14 +186,19 @@ def validate_server_args(
         if getattr(args, name) not in supported:
             raise ValueError(f"MemT requires {name} in {supported!r}")
     for name in DISALLOWED_SERVER_FLAGS:
-        if getattr(args, name):
+        if hasattr(args, name) and getattr(args, name):
             raise ValueError(f"MemT does not support {name}")
     for name, supported in MODEL_SERVER_VALUES[model].items():
-        if getattr(args, name) not in supported:
+        if name == "enable_dp_attention" and not hasattr(args, name):
+            value = getattr(args, "attn_dp_size", 1) > 1
+        else:
+            value = getattr(args, name)
+        if value not in supported:
             raise ValueError(f"{model} requires {name} in {supported!r}")
-    if model == "memt-flash" and args.tp_size != args.dp_size:
+    _attn_dp = getattr(args, "attn_dp_size", getattr(args, "dp_size", 1))
+    if model == "memt-flash" and args.tp_size != _attn_dp:
         raise ValueError(
-            "MemT-1.0-Flash requires attention TP=1 (DP attention with tp_size == dp_size)"
+            "MemT-1.0-Flash requires attention TP=1 (attn_dp_size == tp_size)"
         )
     minimum_prefill = chunk_tokens
     if args.max_prefill_tokens < minimum_prefill:

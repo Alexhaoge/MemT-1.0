@@ -22,7 +22,7 @@ from memt_sglang.validation import (
     validate_server_args,
 )
 
-_DP_FLAGS = ("--dp-size", "--data-parallel-size")
+_DP_FLAGS = ("--dp-size", "--data-parallel-size", "--attn-dp-size")
 
 
 def _requested_dp_size(argv):
@@ -217,7 +217,10 @@ def prepare(argv):
             ):
                 os.environ.setdefault("SGLANG_DSV4_" + name, value)
     if model == "memt-flash":
-        engine.append("--enable-dp-attention")
+        if not any(a == "--attn-dp-size" or a.startswith("--attn-dp-size=") for a in engine):
+            _dp = _requested_dp_size(engine)
+            if _dp:
+                engine.append(f"--attn-dp-size={_dp}")
     if model == "memt-pro" and not any(
         value == "--mamba-ssm-dtype" or value.startswith("--mamba-ssm-dtype=")
         for value in rest
@@ -312,9 +315,10 @@ def resolve_flash_prefill(options, args, identity):
                 f"requested {intent.dp_size}, resolved {getattr(args, 'dp_size', None)}"
             )
         intent = replace(intent, dp_size=args.dp_size)
-    phase = args.cuda_graph_config.prefill
+    _cfg = args.cuda_graph_config
+    phase = _cfg["prefill"] if isinstance(_cfg, dict) else _cfg.prefill
     receipt = prefill_identity(intent, phase)
-    if phase.backend != "disabled":
+    if (phase["backend"] if isinstance(phase, dict) else phase.backend) != "disabled":
         if intent.requested_backend != "breakable":
             raise ValueError(
                 "Flash prefill resolved enabled without an explicit request"
@@ -439,7 +443,7 @@ def run_detokenizer(*args, **kwargs):
 
 def init_tokenizer(*args, **kwargs):
     bootstrap(worker=False)
-    from sglang.srt.entrypoints.http_server import init_tokenizer_manager
+    from sglang.srt.entrypoints.engine import init_tokenizer_manager
 
     result = init_tokenizer_manager(*args, **kwargs)
     from memt_sglang.runtime.hooks import install_tokenizer_control
@@ -505,13 +509,15 @@ def main(argv=None):
         "1",
         "true",
     ):
-        from sglang.srt.server_args import (
-            add_deterministic_attention_backend_choices,
-            add_radix_supported_deterministic_attention_backend_choices,
-        )
-
-        add_deterministic_attention_backend_choices(["dsv4"])
-        add_radix_supported_deterministic_attention_backend_choices(["dsv4"])
+        try:
+            from sglang.srt.server_args import (
+                add_deterministic_attention_backend_choices,
+                add_radix_supported_deterministic_attention_backend_choices,
+            )
+            add_deterministic_attention_backend_choices(["dsv4"])
+            add_radix_supported_deterministic_attention_backend_choices(["dsv4"])
+        except ImportError:
+            pass
 
     from memt_sglang.runtime.http import install_http
 

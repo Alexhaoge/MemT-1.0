@@ -3,8 +3,8 @@
 from importlib import metadata
 
 __version__ = "0.1.0"
-SGLANG_VERSION = "0.5.16"
-SGLANG_REFERENCE_COMMIT = "fdebc938f7f4d16fe6b9f55dcd9a767cf0899ea1"
+SGLANG_VERSION = "1.0.2.dev593+g25411fdb4"
+SGLANG_REFERENCE_COMMIT = "g25411fdb4"
 
 
 def require_sglang() -> None:

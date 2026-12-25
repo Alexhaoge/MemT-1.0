@@ -6,7 +6,7 @@ from memt_sglang.protocol import MemoryRequest, is_memt_rid
 
 
 def install_atomic_commit_guard():
-    from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+    from sglang.srt.managers.scheduler_components.prefill_admission import AddReqResult, PrefillAdder
 
     original = PrefillAdder.add_one_req
     if getattr(original, "_memt_atomic_commits", False):

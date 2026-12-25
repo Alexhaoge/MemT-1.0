@@ -205,23 +205,29 @@ def validate_native_kv_capacity(actual, requested):
 def sync_graph_config(args):
     """Use resolved native backends for worker hooks; reject unsupported ones."""
     graph = args.cuda_graph_config
-    phases = {phase: getattr(graph, phase) for phase in ("prefill", "decode")}
+    phases = {phase: (graph[phase] if isinstance(graph, dict) else getattr(graph, phase))
+              for phase in ("prefill", "decode")}
     for phase, config in phases.items():
-        if config.backend not in ("disabled", "breakable"):
+        backend = config["backend"] if isinstance(config, dict) else config.backend
+        if backend not in ("disabled", "breakable"):
             raise ValueError(
                 f"MemT {phase} graph requires disabled or breakable backend"
             )
-    args.cuda_graph_config = replace(graph, **phases)
+    if isinstance(graph, dict):
+        graph.update(phases)
+        args.cuda_graph_config = graph
+    else:
+        args.cuda_graph_config = replace(graph, **phases)
     os.environ.update(
         {
             "MEMT_EXPERIMENT_" + phase.upper() + "_GRAPH": "1"
-            if config.backend == "breakable"
+            if (config["backend"] if isinstance(config, dict) else config.backend) == "breakable"
             else "0"
             for phase, config in phases.items()
         }
     )
     if enabled("MEMORY_DECODE_GRAPH"):
-        if phases["decode"].backend != "breakable" or not enabled("SLOT_READ"):
+        if (phases["decode"]["backend"] if isinstance(phases["decode"], dict) else phases["decode"].backend) != "breakable" or not enabled("SLOT_READ"):
             raise ValueError(
                 "Memory decode graph requires breakable decode and SLOT_READ=1"
             )

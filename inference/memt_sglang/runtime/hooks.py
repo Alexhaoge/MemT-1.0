@@ -61,7 +61,7 @@ def calculate_budget(
 
 def _measure_free_gib(runner) -> float:
     from sglang.srt.distributed.parallel_state import get_world_group
-    from sglang.srt.utils.common import get_available_gpu_memory
+    from sglang.srt.utils.device import get_available_gpu_memory
 
     world = get_world_group()
     # kv_cache_configurator.py:1531-1536 uses WORLD, not attention TP. This
@@ -122,12 +122,12 @@ def install_alloc_memory_pool_hook(runner_class: type) -> None:
         return
 
     @wraps(original)
-    def alloc_memory_pool(self, memory_pool_config=None):
+    def alloc_memory_pool(self, memory_pool_config=None, *, draft_parallel_layout=None):
         # model_executor/model_runner.py:728-749: preserve the optional argument,
         # allocate before configure(), inspect max_total_num_tokens afterwards.
         # managers/tp_worker.py:374-378 calls this on target and draft runners.
         if self.is_draft_worker:
-            return original(self, memory_pool_config)
+            return original(self, memory_pool_config, draft_parallel_layout=draft_parallel_layout)
         shapes = getattr(self.model, "memt_state_shapes", None)
         hf_config = self.model_config.hf_config
         if shapes is None:
@@ -140,7 +140,7 @@ def install_alloc_memory_pool_hook(runner_class: type) -> None:
                 raise ValueError(
                     "MemT model did not provide memt_state_shapes before pool allocation"
                 )
-            return original(self, memory_pool_config)
+            return original(self, memory_pool_config, draft_parallel_layout=draft_parallel_layout)
         if not isinstance(shapes, Mapping):
             raise ValueError("memt_state_shapes must map layer IDs to state shapes")
         session_bytes = state_bytes_per_session(shapes)
@@ -217,7 +217,7 @@ def install_alloc_memory_pool_hook(runner_class: type) -> None:
                 free_after,
                 budget.remaining_bytes,
             )
-            result = original(self, memory_pool_config)
+            result = original(self, memory_pool_config, draft_parallel_layout=draft_parallel_layout)
             # model_runner.py:737 obtains the final native capacity. This catches
             # GDN reservations, alignment and explicit max-total-tokens limits.
             tokens = self.max_total_num_tokens
