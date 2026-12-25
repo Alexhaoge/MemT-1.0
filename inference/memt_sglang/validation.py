@@ -18,6 +18,7 @@ REQUIRED_SERVER_VALUES = {
     "attn_cp_size": 1,
     "dcp_size": 1,
     "tokenizer_worker_num": 1,
+    "nnodes": 1,
     "quantization": None,
     "speculative_algorithm": None,
     "disaggregation_mode": "null",
@@ -93,6 +94,38 @@ NPU_FLASH_UNSUPPORTED_ENV = (
     "DECODE_OVERLAP",
 )
 
+# These features depend on SGLang internals that changed in 1.0 (GPU graph
+# runners, stable-C4 overlay, PrefillOutcome/Req fields).  Until a follow-up
+# ports them, Flash must run eagerly on both CUDA and Ascend; rejecting them
+# explicitly is safer than enabling a path that fails inside the scheduler.
+FLASH_EAGER_ONLY_ENV = (
+    "PREFILL_GRAPH",
+    "DECODE_GRAPH",
+    "MEMORY_DECODE_GRAPH",
+    "C4_STABLE_TOPK",
+    "QUERY_CHUNKS",
+)
+
+
+def _validate_flash_latest(args, model, environment):
+    if model != "memt-flash":
+        return
+    from memt_sglang.runtime.features import enabled
+
+    requested = [
+        name
+        for name in FLASH_EAGER_ONLY_ENV
+        if enabled(name, environment=environment)
+    ]
+    if requested:
+        raise ValueError(
+            "MemT Flash on the SGLang 1.0 compatibility baseline supports only "
+            "the eager path; these experimental features are not ported yet: "
+            + ", ".join("MEMT_EXPERIMENT_" + name + "=0" for name in requested)
+            + ". For CUDA use the last 0.5.16-compatible release/patch; on "
+            "Ascend A5 use the eager BF16 launch profile."
+        )
+
 
 def _validate_npu_flash(args, model, environment, *, npu_available):
     """Eager Ascend-950 BF16 Flash policy.
@@ -124,10 +157,14 @@ def _validate_npu_flash(args, model, environment, *, npu_available):
     if coalescing_configured:
         requested.append("QUERY_COALESCE")
     if requested:
+        where = {"QUERY_COALESCE": "MEMT_EXPERIMENT_QUERY_COALESCE_MS=0"}
         raise ValueError(
             "MemT Flash on Ascend A5 currently supports only the eager BF16 "
             "path; disable: "
-            + ", ".join("MEMT_EXPERIMENT_" + name + "=0" for name in requested)
+            + ", ".join(
+                where.get(name, "MEMT_EXPERIMENT_" + name + "=0")
+                for name in requested
+            )
         )
     backend = getattr(args, "attention_backend", None)
     if backend != "dsv4":
@@ -188,18 +225,21 @@ def _validate_query_coalescing_layout(args, model):
 
     Nano: the TP leader broadcasts each decision on the attention-TP group, which
     needs no DP attention (already enforced for Nano) and works for any TP size.
-    Flash: the DP path all-reduces one row per DP rank on the world group, so it
-    needs DP attention with attention TP1 (tp == dp) and DP >= 2. ep == tp is
-    not required by coalescing itself; it is kept so coalescing is only offered
-    on the MoE split that was validated, not on ep != tp layouts.
+    Flash: the DP path all-reduces one row per attention-DP rank on the world
+    group, so it needs attention DP with attention TP1
+    (tp == attn_dp_size == ep, model replicas dp_size == 1) and
+    attn_dp_size >= 2.
     """
-    tp, dp, ep = args.tp_size, args.dp_size, args.ep_size
+    tp, ep = args.tp_size, args.ep_size
+    replicas = getattr(args, "dp_size", 1)
+    attn_dp = getattr(args, "attn_dp_size", 1)
     if model == "memt-nano":
         return
-    if not (args.enable_dp_attention and dp >= 2 and tp == dp and ep == tp):
+    if not (attn_dp >= 2 and tp == attn_dp and ep == tp and replicas == 1):
         raise ValueError(
             "Query coalescing requires DP attention with attention TP1 "
-            f"(tp == dp == ep, dp >= 2); got tp={tp}, dp={dp}, ep={ep}"
+            f"(tp == attn_dp_size == ep, dp_size == 1, attn_dp_size >= 2); "
+            f"got tp={tp}, attn_dp_size={attn_dp}, ep={ep}, dp_size={replicas}"
         )
 
 
@@ -245,6 +285,7 @@ def validate_server_args(
     from memt_sglang.runtime.device import is_npu_available
 
     npu_available = is_npu_available()
+    _validate_flash_latest(args, model, environment)
     _validate_npu_flash(args, model, environment, npu_available=npu_available)
     from memt_sglang.runtime.features import (
         validate_graphs,

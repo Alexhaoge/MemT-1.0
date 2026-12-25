@@ -8,7 +8,12 @@ import sys
 from importlib import metadata
 from pathlib import Path
 
-from memt_sglang import SGLANG_REFERENCE_COMMIT, SGLANG_VERSION, require_sglang
+from memt_sglang import (
+    SGLANG_REFERENCE_COMMIT,
+    SGLANG_VERSION,
+    installed_sglang,
+    require_sglang,
+)
 from memt_sglang._vendor.fla import __version__ as FLA_VERSION
 from memt_sglang.runtime.features import (
     enabled,
@@ -308,6 +313,8 @@ def prepare(argv):
         "chunk_tokens": memory_config.chunk_tokens,
         "sglang_version": SGLANG_VERSION,
         "sglang_reference_commit": SGLANG_REFERENCE_COMMIT,
+        "installed_sglang_distribution": installed_sglang()[0],
+        "installed_sglang_version": installed_sglang()[1],
         "config_sha256": hashlib.sha256(raw).hexdigest(),
         "model_revision": config.get("_commit_hash"),
         "memt_checkpoint_id": config.get("memt_checkpoint_id"),
@@ -585,15 +592,13 @@ def main(argv=None):
         "1",
         "true",
     ):
-        try:
-            from sglang.srt.server_args import (
-                add_deterministic_attention_backend_choices,
-                add_radix_supported_deterministic_attention_backend_choices,
-            )
-            add_deterministic_attention_backend_choices(["dsv4"])
-            add_radix_supported_deterministic_attention_backend_choices(["dsv4"])
-        except ImportError:
-            pass
+        from sglang.srt.server_args import (
+            add_deterministic_attention_backend_choices,
+            add_radix_supported_deterministic_attention_backend_choices,
+        )
+
+        add_deterministic_attention_backend_choices(["dsv4"])
+        add_radix_supported_deterministic_attention_backend_choices(["dsv4"])
 
     from memt_sglang.runtime.http import install_http
 
@@ -624,8 +629,11 @@ def main(argv=None):
         )
         else "eager"
     )
+    sglang_distribution, sglang_installed_version = installed_sglang()
     identity["dependencies"] = {
-        name: metadata.version(name) for name in ("sglang", "torch", "transformers")
+        (sglang_distribution or "sglang"): sglang_installed_version,
+        "torch": metadata.version("torch"),
+        "transformers": metadata.version("transformers"),
     }
     identity["max_prefill_tokens"] = args.max_prefill_tokens
     from transformers import AutoTokenizer

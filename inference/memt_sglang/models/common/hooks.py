@@ -172,8 +172,12 @@ class MemoryHooks:
         import torch
 
         start = time.monotonic()
-        dp = runner.server_args.dp_size if self.dp_attention else 1
         server_args = runner.server_args
+        dp = (
+            server_args.dp_size * getattr(server_args, "attn_dp_size", 1)
+            if self.dp_attention
+            else 1
+        )
         decode = _warmup_decode_batches(server_args, dp)
         prefill = _warmup_prefill_lengths(server_args)
         runtime = self.model.memt_runtime

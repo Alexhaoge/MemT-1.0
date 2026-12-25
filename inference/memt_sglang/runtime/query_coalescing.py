@@ -141,7 +141,10 @@ def _exchange_dp_observation(scheduler, observation):
     group = get_world_group()
     # Every DP rank enters once per scheduling iteration, including empty ranks.
     # This is CPU scheduling metadata, independent of TP1 memory computation.
-    world = scheduler.server_args.dp_size
+    # SGLang 1.0: num_dp_ranks = model replicas * attention-DP groups.
+    world = scheduler.server_args.dp_size * getattr(
+        scheduler.server_args, "attn_dp_size", 1
+    )
     if group.world_size != world:
         raise RuntimeError(
             "Flash coalescing requires one attention-DP rank per world rank"
