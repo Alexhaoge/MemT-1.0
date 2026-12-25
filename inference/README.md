@@ -14,6 +14,7 @@ The scripts provide one runnable starting configuration. They have not been deep
 
 - [Installation](#installation)
 - [Start a server](#start-a-server)
+- [Ascend 950 (A5)](#ascend-950-a5)
 - [Python client](#python-client)
 - [HTTP reference](#http-reference)
 - [Checkpoint and snapshot formats](#checkpoint-and-snapshot-formats)
@@ -224,6 +225,15 @@ The graph also requires a breakable decode backend with overlap scheduling off;
 the launcher rejects incompatible combinations before any worker starts.
 
 The launcher sets internal worker variables for the model (Nano, Flash or Pro), configuration identity and snapshot storage, together with the SGLang model package path and required kernel settings. These are managed by the launcher rather than supplied as deployment options.
+
+## Ascend 950 (A5)
+
+Ascend 950 (A5) support is experimental and targets SGLang 1.0 instead of the CUDA 0.5.16 baseline pinned by the `[server]` extra. Two profiles are provided:
+
+* **Route A/B (plugin-owned model)** — `start_memt_flash_npu.sh` serves MemT-1.0-Flash with BF16 KV cache, the `dsv4` attention backend and the device-neutral eager torch memory writer. Graph, overlap and stable-C4 experiments are rejected on A5 by the launcher.
+* **Route C (native backbone + memory adapter)** — `tools/route_c_convert.py` converts MemT-1.0-Flash into a native-named `backbone/` plus a separate BF16 `memory/` bundle; `memt_sglang.route_c` mounts the BF16 memory blocks and hooks on SGLang's native `DeepseekV4ForCausalLM` (also through the `memt_sglang.route_c.models` external model package). The native loader and its quantized kernels are left untouched; `wo_a` must stay BF16.
+
+See [docs/ascend_a5.md](docs/ascend_a5.md) for the conversion command, launch profile, invariants, CPU tests and known limitations.
 
 ## Python client
 
