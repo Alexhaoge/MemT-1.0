@@ -14,6 +14,7 @@ from memt_sglang.models.deepseek.ops.compiled_tensor_ops import (
 )
 from memt_sglang.models.deepseek.ops.packed import token_memory_packed
 from memt_sglang.models.deepseek.ops.read import packed_snapshot_read
+from memt_sglang.runtime.device import is_accelerator_device
 
 
 class _LatentNorm(nn.Module):
@@ -177,7 +178,7 @@ class DeepSeekMemoryBlock(nn.Module):
         if (
             hidden_states.ndim != 2
             or hidden_states.shape[1] != self.hidden_size
-            or (not hidden_states.is_cuda)
+            or (not is_accelerator_device(hidden_states.device))
             or (hidden_states.dtype != torch.bfloat16)
             or (not lengths)
             or any((type(length) is not int or length < 1 for length in lengths))

@@ -22,23 +22,76 @@ from memt_sglang.validation import (
     validate_server_args,
 )
 
-_DP_FLAGS = ("--dp-size", "--data-parallel-size", "--attn-dp-size")
+_ATTN_DP_FLAGS = ("--attn-dp-size", "--attention-data-parallel-size")
+# SGLang 1.0 renamed the old --dp-size-with-DP-attention model: --dp-size now
+# means independent model replicas, while --attn-dp-size is the number of
+# attention DP groups inside the TP group.  MemT Flash requires attention TP1
+# (attn_dp_size == tp_size, dp_size == 1).
+_LEGACY_DP_FLAGS = ("--dp-size", "--data-parallel-size")
+
+
+def _pop_int_flags(argv, names):
+    """Remove ``--flag N``/``--flag=N`` pairs for ``names`` from argv."""
+    remaining, values = [], []
+    index = 0
+    while index < len(argv):
+        flag, separator, inline = argv[index].partition("=")
+        if flag not in names:
+            remaining.append(argv[index])
+            index += 1
+            continue
+        if separator:
+            raw = inline
+        elif index + 1 < len(argv):
+            raw = argv[index + 1]
+            index += 1
+        else:
+            raise ValueError(f"{flag} requires a value")
+        try:
+            values.append(int(raw))
+        except ValueError:
+            raise ValueError(f"{flag} must be an integer, got {raw!r}") from None
+        index += 1
+    return remaining, values
+
+
+def _normalize_flash_dp_argv(rest):
+    """Translate legacy Flash ``--dp-size N`` to SGLang 1.0 ``--attn-dp-size N``.
+
+    Old Flash deployments passed ``--dp-size N`` with ``--tp-size N`` and the
+    launcher added ``--enable-dp-attention``.  SGLang 1.0 rejects combining
+    --dp-size and --attn-dp-size, so translate the legacy spelling and remove
+    the model-replica flag.  A caller that already uses the new spelling is
+    kept as-is.  Returns ``(remaining_argv, attn_dp_size_or_None)``.
+    """
+    rest, legacy = _pop_int_flags(rest, _LEGACY_DP_FLAGS)
+    rest, explicit = _pop_int_flags(rest, _ATTN_DP_FLAGS)
+    if len(set(legacy)) > 1 or len(set(explicit)) > 1 or (legacy and explicit):
+        raise ValueError(
+            "Conflicting Flash parallelism flags: pass only --attn-dp-size N "
+            "(the legacy --dp-size N alias cannot be combined with it)"
+        )
+    value = legacy[0] if legacy else (explicit[0] if explicit else None)
+    if value is None:
+        return rest, None
+    if value < 1:
+        raise ValueError(f"--attn-dp-size must be a positive integer, got {value}")
+    return [*rest, f"--attn-dp-size={value}"], value
 
 
 def _requested_dp_size(argv):
-    """Read the DP size from argv before native parsing.
+    """Read the attention DP size from argv before native parsing.
 
-    FlashPrefillIntent must exist before SGLang resolves arguments, but the
-    replay consensus gathers one vote per DP rank, so the intent needs the real
-    size. Only the canonical flag and its documented alias are parsed here;
-    resolve_flash_prefill() cross-checks the result against args.dp_size, which
-    is what native actually resolved (including abbreviations and config
-    merging). Returns None when the flag is absent.
+    Kept under its historical name for the Flash prefill intent: in SGLang 1.0
+    this is ``attn_dp_size`` (the number of attention DP groups / replay
+    votes), not the model-replica ``dp_size``.  Only the canonical flag and its
+    alias are parsed here; resolve_flash_prefill() cross-checks the result
+    against ``args.attn_dp_size``.  Returns None when the flag is absent.
     """
     found = None
     for index, value in enumerate(argv):
         flag, separator, inline = value.partition("=")
-        if flag not in _DP_FLAGS:
+        if flag not in _ATTN_DP_FLAGS:
             continue
         if separator:
             raw = inline
@@ -51,7 +104,7 @@ def _requested_dp_size(argv):
         except ValueError:
             raise ValueError(f"{flag} must be an integer, got {raw!r}") from None
         if found is not None and found != parsed:
-            raise ValueError(f"Conflicting DP size flags: {found} and {parsed}")
+            raise ValueError(f"Conflicting attention DP size flags: {found} and {parsed}")
         found = parsed
     return found
 
@@ -83,7 +136,7 @@ def _flash_prefill_config(rest, graph):
     if dp_size is None:
         if backend == "breakable":
             raise ValueError(
-                "Flash prefill graph requires an explicit --dp-size (attention TP1)"
+                "Flash prefill graph requires an explicit --attn-dp-size (attention TP1)"
             )
         dp_size = 1
     intent = FlashPrefillIntent(backend, tuple(tokens), dp_size)
@@ -179,6 +232,7 @@ def prepare(argv):
     }
     options.flash_prefill_intent = None
     if model == "memt-flash":
+        rest, _flash_attn_dp = _normalize_flash_dp_argv(rest)
         rest, graph, options.flash_prefill_intent = _flash_prefill_config(rest, graph)
     engine = [
         "--model-path",
@@ -202,6 +256,14 @@ def prepare(argv):
     if strict_requested:
         if os.environ.get("MEMT_NUMERICS") == "fast":
             raise ValueError("fast conflicts with --enable-deterministic-inference")
+        from memt_sglang.runtime.device import is_npu_available
+
+        if model == "memt-flash" and is_npu_available():
+            raise ValueError(
+                "MemT Flash on Ascend A5 does not support the CUDA deterministic "
+                "numerics tier (stable C4 / SGLANG_DSV4_* switches); keep "
+                "MEMT_NUMERICS=auto/fast and omit --enable-deterministic-inference"
+            )
         if "--enable-deterministic-inference" not in engine:
             engine.append("--enable-deterministic-inference")
         if model == "memt-flash":
@@ -217,10 +279,19 @@ def prepare(argv):
             ):
                 os.environ.setdefault("SGLANG_DSV4_" + name, value)
     if model == "memt-flash":
-        if not any(a == "--attn-dp-size" or a.startswith("--attn-dp-size=") for a in engine):
-            _dp = _requested_dp_size(engine)
-            if _dp:
-                engine.append(f"--attn-dp-size={_dp}")
+        from memt_sglang.runtime.device import is_npu_available
+
+        if is_npu_available():
+            from memt_sglang.runtime.device import apply_npu_bf16_environment
+
+            # SGLang's A5 BF16 DeepSeek-V4 rollout is selected by the dsv4
+            # attention backend and requires a fixed set of kernel switches.
+            apply_npu_bf16_environment()
+            if not any(
+                a == "--attention-backend" or a.startswith("--attention-backend=")
+                for a in engine
+            ):
+                engine.extend(["--attention-backend", "dsv4"])
     if model == "memt-pro" and not any(
         value == "--mamba-ssm-dtype" or value.startswith("--mamba-ssm-dtype=")
         for value in rest
@@ -309,12 +380,15 @@ def resolve_flash_prefill(options, args, identity):
         # The pre-parse intent carries the DP size from argv; native is the
         # authority. A mismatch means an unparsed form (abbreviation, merged
         # config) reached SGLang, and the replay vote count would be wrong.
-        if getattr(args, "dp_size", None) != intent.dp_size:
+        resolved_attn_dp = getattr(
+            args, "attn_dp_size", getattr(args, "dp_size", None)
+        )
+        if resolved_attn_dp != intent.dp_size:
             raise ValueError(
                 "Flash prefill DP size differs from the resolved argument: "
-                f"requested {intent.dp_size}, resolved {getattr(args, 'dp_size', None)}"
+                f"requested {intent.dp_size}, resolved {resolved_attn_dp}"
             )
-        intent = replace(intent, dp_size=args.dp_size)
+        intent = replace(intent, dp_size=resolved_attn_dp)
     _cfg = args.cuda_graph_config
     phase = _cfg["prefill"] if isinstance(_cfg, dict) else _cfg.prefill
     receipt = prefill_identity(intent, phase)
@@ -335,7 +409,9 @@ def resolve_flash_prefill(options, args, identity):
         **identity,
         "flash_prefill": {
             **receipt,
-            "resolved_dp_size": args.dp_size,
+            "resolved_dp_size": getattr(
+                args, "attn_dp_size", getattr(args, "dp_size", 1)
+            ),
             "actual": _unobserved_flash_actual(),
         },
     }
@@ -573,7 +649,13 @@ def main(argv=None):
     }[identity["model"]]
     os.environ["MEMT_HF_SNAPSHOT_IDENTITY"] = identity["snapshot_identity"]
     os.environ["MEMT_MEMORY_ENCODING"] = identity["memory_encoding"]
-    install_http(http_server, identity, dp_size=args.dp_size)
+    # SGLang 1.0: --dp-size counts model replicas and --attn-dp-size counts
+    # attention DP groups inside the TP group.  MemT's HTTP control plane is
+    # per scheduler, so it needs the product (num_dp_ranks), not args.dp_size.
+    num_dp_ranks = (
+        getattr(args, "dp_size", 1) * getattr(args, "attn_dp_size", 1)
+    )
+    install_http(http_server, identity, dp_size=num_dp_ranks)
     try:
         # 0.5.16 Engine forwards the scheduler callback through its DP controller.
         http_server.launch_server(

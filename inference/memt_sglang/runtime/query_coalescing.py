@@ -83,12 +83,13 @@ class QueryCoalescer:
 
 def _broadcast_decision(scheduler, decision):
     import torch
+    from .parallel import attn_tp_size
 
     values = [decision]
     # Without DP attention every rank runs the same batch; rank 0 of the
     # attention-TP group owns the wall clock so rank clocks cannot diverge
     # before model collectives. A single-rank group needs no broadcast.
-    if scheduler.ps.attn_tp_size == 1:
+    if attn_tp_size() == 1:
         return decision
     torch.distributed.broadcast_object_list(
         values, src=0, group=scheduler.attn_tp_cpu_group
@@ -152,7 +153,9 @@ def _exchange_dp_observation(scheduler, observation):
 
 
 def _dp_prefill(scheduler, native, config, prefill_delayer_single_pass, running_batch):
-    if scheduler.ps.attn_tp_size != 1:
+    from .parallel import attn_tp_size, dp_rank
+
+    if attn_tp_size() != 1:
         raise RuntimeError("DP query coalescing requires attention TP1 (tp == dp)")
     policy = getattr(scheduler, "_memt_query_coalescer", None)
     if policy is None:
@@ -200,7 +203,7 @@ def _dp_prefill(scheduler, native, config, prefill_delayer_single_pass, running_
         return None, running_batch
     if decision["reason"] == "bypass":
         policy.clear()
-    elif scheduler.ps.dp_rank == 0:
+    elif dp_rank() == 0:
         logger.info(
             "MemT DP query coalescing: reason=%s requests=%d tokens=%d max_wait_ms=%.3f",
             decision["reason"],
@@ -255,7 +258,9 @@ def install_query_coalescing(scheduler_class, config):
         if bypass:
             policy.clear()
         else:
-            leader = self.ps.attn_tp_rank == 0
+            from .parallel import attn_tp_rank
+
+            leader = attn_tp_rank() == 0
             decision = policy.decide(requests, time.monotonic()) if leader else None
             decision = _broadcast_decision(self, decision)
             if decision["wait"]:

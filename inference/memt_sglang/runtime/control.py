@@ -251,7 +251,9 @@ class WorkerControl:
             if transaction is not None
             else self.sessions.has_memory[envelope["session"]]
         )
-        if self.scheduler.ps.attn_tp_rank == 0:
+        from .parallel import attn_tp_rank
+
+        if attn_tp_rank() == 0:
             return save_snapshot(
                 self.sessions.pool,
                 slot,

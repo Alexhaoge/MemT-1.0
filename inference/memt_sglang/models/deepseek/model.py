@@ -11,6 +11,37 @@ from memt_sglang.models.deepseek.layer import DeepSeekMemoryBlock
 from memt_sglang.models.deepseek.weights import classify_memory, native_weights
 
 
+def _enable_npu_bf16_layout(model, config, quant_config):
+    """Opt the MemT subclass into SGLang's Ascend-950 BF16 DSV4 rollout.
+
+    SGLang's ``maybe_configure_bf16`` only registers its Ascend adapter for the
+    stock ``deepseek_v4`` model type / architecture.  MemT keeps its own
+    ``memt_deepseek_v4`` HF type and model registry entry, so the adapter never
+    wraps this class automatically.  Reproduce the adapter's constructor setup
+    here: the layout marker makes the NPU attention/pool hooks choose the full
+    BF16 KV layout, FP32 router logits match the stock BF16 rollout, and the
+    checked weight filter validates BF16 tensors before the native loader.
+
+    Only applies to the unquantized Flash path on a live NPU.  CPU/CUDA keep
+    the original behavior; the quantized backbone path (route C) has its own
+    loader and must not set ``_npu_v4_layout``.
+    """
+    if quant_config is not None:
+        return None
+    from memt_sglang.runtime.device import is_npu_available
+
+    if not is_npu_available():
+        return None
+    from sglang.srt.hardware_backend.npu.dsv4.bf16_weights import (
+        init_npu_weight_filter,
+    )
+    from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
+
+    config.router_fp32 = True
+    config._npu_v4_layout = NPUDSV4KVLayout.V4_FULL_BF16
+    return init_npu_weight_filter(model, config)
+
+
 class MemTDeepseekV4ForCausalLM(NativeDeepseekV4):
     """Native backbone names plus the published MemT memory parameter names."""
 
@@ -42,6 +73,7 @@ class MemTDeepseekV4ForCausalLM(NativeDeepseekV4):
             require_flash_capture_owners()
         self._memory_config = config.memory_config
         self._memory_loaded = False
+        self._npu_weight_filter = _enable_npu_bf16_layout(self, config, quant_config)
         super().__init__(config, quant_config=quant_config, prefix=prefix)
         if enabled("MEMORY_DECODE_GRAPH") and not getattr(
             self.model, "_pin_decode_graph_owners", False
@@ -65,11 +97,17 @@ class MemTDeepseekV4ForCausalLM(NativeDeepseekV4):
             )
             for layer in memory_config.layers
         }
+
+        def native_load(stream):
+            if self._npu_weight_filter is not None:
+                stream = self._npu_weight_filter(stream, is_nextn=False)
+            return super(MemTDeepseekV4ForCausalLM, self).load_weights(
+                stream, is_nextn=False
+            )
+
         result = load_hf_weights(
             weights,
-            lambda stream: super(MemTDeepseekV4ForCausalLM, self).load_weights(
-                stream, is_nextn=False
-            ),
+            native_load,
             blocks,
             classify_memory,
         )

@@ -3,6 +3,7 @@
 from itertools import accumulate
 
 import torch
+from memt_sglang.runtime.device import is_accelerator_device
 
 
 def boundaries(lengths, device):
@@ -11,13 +12,20 @@ def boundaries(lengths, device):
 
 def validate_packed_inputs(block, hidden_states, read_states, write_states, lengths):
     """Check metadata once without reading or synchronizing device tensors."""
+    supported_device = is_accelerator_device(hidden_states.device) or (
+        hidden_states.device.type == "cpu"
+        and hidden_states.dtype == torch.bfloat16
+    )
     if (
         hidden_states.ndim != 2
         or hidden_states.shape[1] != block.hidden_size
-        or not hidden_states.is_cuda
+        or not supported_device
         or hidden_states.dtype != torch.bfloat16
     ):
-        raise ValueError("Memory expects CUDA BF16 hidden states [tokens, hidden_size]")
+        raise ValueError(
+            "Memory expects BF16 hidden states [tokens, hidden_size] on a CUDA/NPU "
+            "device (or CPU for the torch reference backend)"
+        )
     if (
         not lengths
         or any(length <= 0 for length in lengths)

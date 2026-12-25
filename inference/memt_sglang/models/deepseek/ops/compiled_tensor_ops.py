@@ -7,21 +7,35 @@ import torch.nn.functional as F
 from transformers.activations import ACT2FN
 
 from memt_sglang.models.deepseek.ops.normalization import l2norm
+from memt_sglang.runtime.device import (
+    current_stream,
+    stream_context,
+    torch_compile_enabled,
+)
 
 
 @lru_cache(maxsize=64)
-def _epsilon_buffer(values, dtype, stream):
+def _epsilon_buffer(values, dtype, device, stream):
     # Keep immutable constants alive and confined to their initialization stream.
     # In particular, never round host epsilon values through BF16 model weights.
-    with torch.cuda.stream(stream):
-        return torch.tensor(values, dtype=dtype, device=stream.device)
+    with stream_context(stream):
+        return torch.tensor(values, dtype=dtype, device=device)
 
 
 def grouped_epsilon(values, latent):
     """Materialize host epsilon once, outside the compiled projection graph."""
     dtype = torch.float64 if latent.dtype == torch.float64 else torch.float32
     return _epsilon_buffer(
-        tuple(values), dtype, torch.cuda.current_stream(latent.device)
+        tuple(values), dtype, latent.device, current_stream(latent.device)
+    )
+
+
+def _compiled(function, *, options=None):
+    """Compile on CUDA; keep the eager semantics on NPU/CPU reference runs."""
+    if not torch_compile_enabled():
+        return function
+    return torch.compile(
+        function, dynamic=True, fullgraph=True, options=options or {}
     )
 
 
@@ -59,10 +73,8 @@ def expand_grouped_qkv(
 
 @cache
 def resolve_grouped_qkv_expansion():
-    return torch.compile(
+    return _compiled(
         expand_grouped_qkv,
-        dynamic=True,
-        fullgraph=True,
         options={"emulate_precision_casts": True},
     )
 
@@ -107,10 +119,8 @@ def expand_head_projections(
 
 @cache
 def resolve_head_expansion():
-    return torch.compile(
+    return _compiled(
         expand_head_projections,
-        dynamic=True,
-        fullgraph=True,
         options={"emulate_precision_casts": True},
     )
 
@@ -125,7 +135,7 @@ def prepare_stable_qk(q, k, erase_factor):
 
 @cache
 def resolve_stable_qk():
-    return torch.compile(prepare_stable_qk, dynamic=True, fullgraph=True)
+    return _compiled(prepare_stable_qk)
 
 
 def _gated_rms_norm(
@@ -145,9 +155,7 @@ def _gated_rms_norm(
 @cache
 def resolve_gated_rms_norm():
     # Keep the eager BF16 rounding points while fusing the wide pointwise chain.
-    return torch.compile(
+    return _compiled(
         _gated_rms_norm,
-        dynamic=True,
-        fullgraph=True,
         options={"emulate_precision_casts": True},
     )

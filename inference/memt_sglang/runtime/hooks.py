@@ -198,7 +198,7 @@ def install_alloc_memory_pool_hook(runner_class: type) -> None:
             # model_runner.py:258-259 separates device type and GPU ordinal.
             device = (
                 torch.device(self.device, self.gpu_id)
-                if self.device == "cuda"
+                if self.device in ("cuda", "npu")
                 else torch.device(self.device)
             )
             pool = StatePool(
@@ -308,24 +308,29 @@ def install_scheduler_hooks():
         if not (request.rid or "").startswith(PREFIX):
             return native_control(self, request)
         envelope = json.loads(request.rid[len(PREFIX) :])
-        rank = self.ps.dp_rank or 0
+        from .parallel import attn_tp_cpu_group, attn_tp_size, dp_rank
+
+        rank = dp_rank()
         result = {"rank": rank, "ok": True, "result": None}
         if rank == envelope["rank"]:
             # Eager scheduling serializes CPU control and forward; synchronize
             # just this rank's stream before freeing/copying memory slots.
-            self.forward_stream.synchronize()
+            from .device import stream_context, synchronize_stream
+
+            synchronize_stream(self.forward_stream)
             try:
-                with torch.cuda.stream(self.forward_stream):
+                with stream_context(self.forward_stream):
                     result["result"] = worker_control(self, envelope)
-                self.forward_stream.synchronize()
+                synchronize_stream(self.forward_stream)
             except (ValueError, SessionError, OSError) as error:
                 result.update(
                     ok=False, error=str(error), error_type=type(error).__name__
                 )
-            if self.ps.attn_tp_size > 1:
-                values = [None] * self.ps.attn_tp_size
+            tp_size = attn_tp_size()
+            if tp_size > 1:
+                values = [None] * tp_size
                 torch.distributed.all_gather_object(
-                    values, result, group=self.attn_tp_cpu_group
+                    values, result, group=attn_tp_cpu_group(self)
                 )
                 errors = [value for value in values if not value["ok"]]
                 if errors:

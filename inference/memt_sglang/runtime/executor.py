@@ -6,6 +6,7 @@ import torch
 
 from memt_sglang.protocol import SessionError
 from memt_sglang.runtime.features import enabled
+from memt_sglang.runtime.device import current_stream
 from memt_sglang.runtime.plan import StepPlan
 from memt_sglang.runtime.prepared import prepare_group
 from memt_sglang.runtime.state import StatePool
@@ -14,7 +15,7 @@ from memt_sglang.runtime.worker_sessions import WorkerSessions
 
 def _metadata_stream(device):
     """Partition every device metadata buffer by its actual creation stream."""
-    return torch.cuda.current_stream(device) if device.type == "cuda" else None
+    return current_stream(device) if device.type in ("cuda", "npu") else None
 
 
 class MemoryRuntime:

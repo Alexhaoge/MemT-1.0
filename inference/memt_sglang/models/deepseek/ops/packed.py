@@ -8,14 +8,10 @@ from dataclasses import replace
 
 import torch
 
-from memt_sglang._vendor.fla.ops.utils.constant import RCP_LN2
-from memt_sglang._vendor.fla.ops.utils.cumsum import chunk_local_cumsum
 from memt_sglang.models.common.constants import WY_TILE_TOKENS
 from memt_sglang.models.common.plan_cache import writer_plan
-from memt_sglang.models.deepseek.ops._triton.intra import write_only_intra
-from memt_sglang.models.deepseek.ops._triton.state import memt_gdn2_fwd_h
 from memt_sglang.models.deepseek.ops.layout import single_commit_plan
-from memt_sglang.models.deepseek.ops.read import snapshot_read
+from memt_sglang.runtime.device import use_triton_memory_ops
 
 
 def packed_plan(lengths, device, *, chunk_tokens):
@@ -81,7 +77,55 @@ def token_memory_packed(
     scale,
     chunk_tokens,
 ):
+    """Commit packed memory samples using CUDA Triton or the torch backend.
+
+    Triton is imported lazily so importing the model on a machine without
+    Triton (Ascend NPU, CPU unit tests) does not fail; those devices use the
+    device-neutral PyTorch reference in ``ops.reference``.
+    """
     plan = writer_plan(packed_plan, lengths, q.device, chunk_tokens=chunk_tokens)
+    if not use_triton_memory_ops(q.device):
+        from memt_sglang.models.deepseek.ops.reference import (
+            RCP_LN2 as TORCH_RCP_LN2,
+            chunk_local_cumsum_reference,
+            memt_gdn2_fwd_h_reference,
+            write_only_intra_reference,
+        )
+        from memt_sglang.models.deepseek.ops.read import snapshot_read
+
+        k, v, log_decay, write = [
+            tensor.contiguous() for tensor in (k, v, log_decay, write)
+        ]
+        cumulative_decay = chunk_local_cumsum_reference(
+            log_decay,
+            chunk_size=WY_TILE_TOKENS,
+            scale=TORCH_RCP_LN2,
+            cu_seqlens=plan.event_slice,
+            chunk_indices=plan.chunk_indices,
+        )
+        write_transform, value_transform, scaled_key = write_only_intra_reference(
+            k, v, cumulative_decay, None, write, plan
+        )
+        _, final = memt_gdn2_fwd_h_reference(
+            kg=scaled_key,
+            w_wy=write_transform,
+            u_wy=value_transform,
+            gk=cumulative_decay,
+            plan=plan,
+            initial_state=write_states.contiguous(),
+            output_final_state=True,
+            return_snapshots=False,
+        )
+        return snapshot_read(
+            q, read_states, lengths, scale, bf16_accumulator_output=True
+        ), final
+
+    from memt_sglang._vendor.fla.ops.utils.constant import RCP_LN2
+    from memt_sglang._vendor.fla.ops.utils.cumsum import chunk_local_cumsum
+    from memt_sglang.models.deepseek.ops._triton.intra import write_only_intra
+    from memt_sglang.models.deepseek.ops._triton.state import memt_gdn2_fwd_h
+    from memt_sglang.models.deepseek.ops.read import snapshot_read
+
     k, v, log_decay, write = [
         tensor.contiguous() for tensor in (k, v, log_decay, write)
     ]

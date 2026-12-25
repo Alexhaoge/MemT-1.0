@@ -73,6 +73,84 @@ DETERMINISTIC_SERVER_VALUES = {
 }
 
 
+# MemT's graph capture, stable C4 overlay, query chunk scheduler patches and
+# overlap phases target CUDA/SGLang internals; the eager Ascend A5 BF16 path
+# does not implement them.  Reject explicit requests instead of silently
+# ignoring an experiment switch.
+NPU_FLASH_UNSUPPORTED_ENV = (
+    "PREFILL_GRAPH",
+    "DECODE_GRAPH",
+    "MEMORY_DECODE_GRAPH",
+    "C4_STABLE_TOPK",
+    "QUERY_CHUNKS",
+    "NANO_COMPILE",
+    "SLOT_READ",
+    "PADDED_DECODE_QUERY",
+    "COMMIT_PLAN_CACHE",
+    "OVERLAP",
+    "DECODE_ONLY_OVERLAP",
+    "PREFILL_OVERLAP",
+    "DECODE_OVERLAP",
+)
+
+
+def _validate_npu_flash(args, model, environment, *, npu_available):
+    """Eager Ascend-950 BF16 Flash policy.
+
+    SGLang's NPU DeepSeek-V4 BF16 rollout uses the ``dsv4`` attention backend
+    and BF16 KV cache, and executes the model eagerly from the memory module's
+    point of view.  Keep the validation explicit so a CUDA-only experiment
+    switch cannot be mistaken for a working NPU configuration.
+    """
+    if model != "memt-flash" or not npu_available:
+        return
+    from memt_sglang.runtime.features import enabled
+
+    requested = [
+        name
+        for name in NPU_FLASH_UNSUPPORTED_ENV
+        if enabled(name, environment=environment)
+    ]
+    from memt_sglang.runtime.query_coalescing import config_from_env
+
+    coalescing_configured = False
+    try:
+        coalescing_configured = config_from_env(environment=environment) is not None
+    except TypeError:
+        # Older helper signature has no environment keyword; evaluate the
+        # process environment only when the caller supplied os.environ.
+        if environment is os.environ:
+            coalescing_configured = config_from_env() is not None
+    if coalescing_configured:
+        requested.append("QUERY_COALESCE")
+    if requested:
+        raise ValueError(
+            "MemT Flash on Ascend A5 currently supports only the eager BF16 "
+            "path; disable: "
+            + ", ".join("MEMT_EXPERIMENT_" + name + "=0" for name in requested)
+        )
+    backend = getattr(args, "attention_backend", None)
+    if backend != "dsv4":
+        raise ValueError(
+            "MemT Flash on Ascend A5 requires --attention-backend dsv4 "
+            f"(got {backend!r})"
+        )
+    if getattr(args, "kv_cache_dtype", None) not in ("auto", "bfloat16", "bf16"):
+        raise ValueError(
+            "MemT Flash on Ascend A5 BF16 requires --kv-cache-dtype bfloat16 "
+            f"(got {getattr(args, 'kv_cache_dtype', None)!r})"
+        )
+    from memt_sglang.runtime.device import NPU_BF16_ENV, _npu_env_matches
+
+    for key, expected in NPU_BF16_ENV.items():
+        actual = environment.get(key)
+        if not _npu_env_matches(key, actual, expected):
+            raise ValueError(
+                f"MemT Flash on Ascend A5 BF16 requires {key}={expected!r} "
+                f"(got {actual!r}); start through memt_sglang.launch"
+            )
+
+
 def validate_model_config(config):
     """Return the MemT family and validated memory configuration."""
     model = memt_model(config)
@@ -162,7 +240,12 @@ def validate_server_args(
     # SGLang consumes --config before constructing ServerArgs; it is not a field.
     if config_file is not None:
         raise ValueError("MemT does not support --config merging")
+    environment = os.environ if environment is None else environment
     _validate_rocm_shared_experts(args, model)
+    from memt_sglang.runtime.device import is_npu_available
+
+    npu_available = is_npu_available()
+    _validate_npu_flash(args, model, environment, npu_available=npu_available)
     from memt_sglang.runtime.features import (
         validate_graphs,
         validate_overlap,
@@ -189,6 +272,8 @@ def validate_server_args(
         if hasattr(args, name) and getattr(args, name):
             raise ValueError(f"MemT does not support {name}")
     for name, supported in MODEL_SERVER_VALUES[model].items():
+        if model == "memt-flash" and name == "kv_cache_dtype" and npu_available:
+            supported = ("auto", "bfloat16", "bf16")
         if name == "enable_dp_attention" and not hasattr(args, name):
             value = getattr(args, "attn_dp_size", 1) > 1
         else:
@@ -207,7 +292,6 @@ def validate_server_args(
         raise ValueError("Engine model path differs from the validated config.json")
     if json.loads(args.json_model_override_args) != {"memt_runtime": runtime}:
         raise ValueError("Engine overrides differ from the validated runtime config")
-    environment = os.environ if environment is None else environment
     if model == "memt-pro":
         for key, expected in (
             ("SGLANG_MAMBA_SSM_DTYPE", "float32"),

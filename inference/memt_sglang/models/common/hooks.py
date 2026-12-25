@@ -99,6 +99,7 @@ class MemoryHooks:
 
     def setup_execution(self, *, dp_attention=False):
         from memt_sglang.runtime.features import enabled
+        from memt_sglang.runtime.device import is_npu_available
 
         self.memory_decode_graph = None
         self.dp_attention = dp_attention
@@ -119,6 +120,12 @@ class MemoryHooks:
         self.graph_enabled = prefill or decode
         if not self.graph_enabled:
             return lambda function: function
+        if is_npu_available() or not torch.cuda.is_available():
+            raise ValueError(
+                "MemT prefill/decode graph capture requires CUDA; "
+                "keep MEMT_EXPERIMENT_PREFILL_GRAPH=0 and "
+                "MEMT_EXPERIMENT_DECODE_GRAPH=0 on Ascend NPU"
+            )
         from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
             eager_on_graph,
         )
@@ -190,7 +197,9 @@ class MemoryHooks:
                         slots,
                         lengths=lengths,
                     )
-            torch.cuda.synchronize()
+            from memt_sglang.runtime.device import synchronize
+
+            synchronize(parameter.device)
         logging.getLogger(__name__).info(
             "MemT tensor warmup complete: decode batches=%s, prefill lengths=%s, "
             "elapsed=%.3fs",

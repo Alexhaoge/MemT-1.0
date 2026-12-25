@@ -75,9 +75,18 @@ class DeepSeekMemoryHooks(MemoryHooks):
             memory = memory.view(len(hidden), attn.n_heads, attn.head_dim)
             memory = memory.reshape(len(hidden), attn.n_local_groups, -1)
             weight = attn.wo_a.weight.view(attn.n_local_groups, attn.o_lora_rank, -1)
-            self.pending[layer] = torch.einsum("tgd,grd->tgr", memory, weight).flatten(
-                1
-            )
+            if memory.device.type == "npu":
+                # Explicit grouped bmm avoids relying on an Inductor/einsum
+                # decomposition on Ascend; it is algebraically identical to
+                # einsum("tgd,grd->tgr", memory, weight).
+                projected = torch.bmm(
+                    memory.transpose(0, 1), weight.transpose(1, 2)
+                ).transpose(0, 1)
+                self.pending[layer] = projected.flatten(1)
+            else:
+                self.pending[layer] = torch.einsum(
+                    "tgd,grd->tgr", memory, weight
+                ).flatten(1)
 
         return hook
 
