@@ -327,7 +327,17 @@ def validate_server_args(
             "MemT-1.0-Flash requires attention TP=1 (attn_dp_size == tp_size)"
         )
     minimum_prefill = chunk_tokens
-    if args.max_prefill_tokens < minimum_prefill:
+    max_prefill_tokens = getattr(args, "max_prefill_tokens", None)
+    if max_prefill_tokens is None:
+        # SGLang 1.0 resolves omitted capacity flags inside Engine after this
+        # plugin-level check; require the operator's explicit value instead of
+        # reading a not-yet-resolved None as if it were resolved.
+        raise ValueError(
+            "MemT on SGLang 1.0 requires an explicit --max-prefill-tokens "
+            f"(>= {minimum_prefill}); run through memt_sglang.launch or pass "
+            "the documented start-script flags."
+        )
+    if max_prefill_tokens < minimum_prefill:
         raise ValueError(f"max_prefill_tokens must be at least {minimum_prefill}")
     if Path(args.model_path).expanduser().resolve() != Path(model_path).resolve():
         raise ValueError("Engine model path differs from the validated config.json")
