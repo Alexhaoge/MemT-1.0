@@ -70,6 +70,8 @@ MemT-1.0 introduces an agentic framework for reusing procedural experience in lo
 
 The examples below serve MemT-1.0-Nano with SGLang and use the `memt_sglang` Python client for conversations with native memory. For deployment details and MemT-1.0-Flash / Pro setup, see the inference guide in [English](inference/README.md) or [简体中文](inference/README_zh.md).
 
+> **Ascend 950 (A5)** support is experimental and targets SGLang 1.0. See [inference/docs/ascend_a5.md](inference/docs/ascend_a5.md) for the BF16 eager profile, the route-C native-backbone conversion and memory adapter, and their limitations.
+
 ### Installation
 
 On a Linux server with NVIDIA CUDA and Python 3.11 or newer, install from the repository's `inference` directory. Python 3.10 and AMD ROCm are supported on a best-effort basis; see [AMD ROCm](inference/README.md#amd-rocm-best-effort).

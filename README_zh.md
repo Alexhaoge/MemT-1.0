@@ -69,6 +69,8 @@ MemT-1.0 提出了一种智能体框架，用于在长程编程任务中复用�
 
 以下示例通过 SGLang 部署 MemT-1.0-Nano，并使用 `memt_sglang` Python 客户端进行带原生记忆的对话。部署细节和 MemT-1.0-Flash / Pro 配置见[中文推理指南](inference/README_zh.md)或[英文推理指南](inference/README.md)。
 
+> **Ascend 950 (A5)** 支持为实验性功能，面向 SGLang 1.0。BF16 eager 启动档、路线 C 原生 backbone 转换与记忆 adapter、以及已知限制见 [inference/docs/ascend_a5.md](inference/docs/ascend_a5.md)。
+
 ### 安装
 
 在配有 NVIDIA CUDA 的 Linux 服务器上，使用 Python 3.11 或更高版本，从仓库的 `inference` 目录安装。Python 3.10 和 AMD ROCm 为尽力支持，见 [AMD ROCm](inference/README_zh.md#amd-rocm尽力支持)。
