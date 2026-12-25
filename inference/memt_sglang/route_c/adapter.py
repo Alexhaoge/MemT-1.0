@@ -15,7 +15,10 @@ whose ``model.layers[L].self_attn`` exposes ``wo_a``/``wo_b``/``n_heads``/
 
 * memory weights are BF16 and loaded strictly (all 300 tensors);
 * memory state stays FP32 (``StatePool``);
-* ``wo_a`` remains a readable BF16 projection (route C keeps it unquantized);
+* ``wo_a`` is readable as BF16 for the memory read projection: either the native
+  weight itself is BF16 (online-quantized backbones), or the caller passes
+  ``wo_a_bf16`` shadows of the dequantized checkpoint matrix when the native
+  backbone keeps a quantized (FP8/MXFP8) ``wo_a`` (official DSV4-0731 on A5);
 * attention TP is 1 for the first cut (the plugin's hook does not shard heads).
 """
 
@@ -178,7 +181,32 @@ def _native_layers(model):
     return layers, start, end
 
 
-def _validate_mount_targets(model, memory_config: DeepSeekMemoryConfig):
+def _wo_a_shadow_shape(attn) -> tuple[int, int]:
+    """Expected ``wo_a`` layout under the route-C attention-TP=1 requirement."""
+    n_local_groups = int(attn.n_local_groups)
+    n_heads = int(attn.n_heads)
+    head_dim = int(attn.head_dim)
+    if n_heads * head_dim % n_local_groups:
+        raise ValueError(
+            f"Native attention head geometry {n_heads}x{head_dim} is not divisible "
+            f"by n_local_groups={n_local_groups}"
+        )
+    return (
+        n_local_groups * int(attn.o_lora_rank),
+        n_heads * head_dim // n_local_groups,
+    )
+
+
+def _validate_mount_targets(model, memory_config: DeepSeekMemoryConfig, wo_a_bf16=None):
+    """Check every mount target before the first block/hook is registered.
+
+    The memory hooks assume attention TP = 1 (full heads and full groups on
+    every rank); DP attention (``--attn-dp-size == --tp-size``) satisfies this.
+    ``wo_a`` must be readable as BF16 for the read projection.  A native FP8
+    checkpoint quantizes ``wo_a`` on A5, so route C keeps a BF16 shadow of the
+    *dequantized checkpoint weight* per memory layer instead (see wrapper).
+    """
+    wo_a_bf16 = wo_a_bf16 or {}
     layers, start, end = _native_layers(model)
     attentions = {}
     for layer in memory_config.layers:
@@ -187,12 +215,46 @@ def _validate_mount_targets(model, memory_config: DeepSeekMemoryConfig):
         attn = getattr(layers[layer], "self_attn", None)
         if attn is None:
             raise ValueError(f"Native layer {layer} has no self_attn module")
-        for attribute in ("wo_a", "wo_b", "n_heads", "head_dim", "n_local_groups", "o_lora_rank"):
+        for attribute in (
+            "wo_a",
+            "wo_b",
+            "n_heads",
+            "head_dim",
+            "n_local_groups",
+            "o_lora_rank",
+        ):
             if not hasattr(attn, attribute):
                 raise ValueError(
                     f"Native attention at layer {layer} lacks {attribute!r} required "
                     "for route-C MemT injection"
                 )
+        if int(getattr(attn, "attn_tp_size", 1)) != 1:
+            raise ValueError(
+                "Route C memory hooks require attention TP=1 on every rank "
+                f"(layer {layer} has attn_tp_size={getattr(attn, 'attn_tp_size')}); "
+                "launch with --attn-dp-size == --tp-size"
+            )
+        expected = _wo_a_shadow_shape(attn)
+        weight = getattr(attn.wo_a, "weight", None)
+        shadow = wo_a_bf16.get(layer)
+        if shadow is not None:
+            if (
+                not isinstance(shadow, torch.Tensor)
+                or shadow.dtype != torch.bfloat16
+                or tuple(shadow.shape) != expected
+            ):
+                raise ValueError(
+                    f"wo_a BF16 shadow for layer {layer} must be bfloat16 "
+                    f"{expected}; got "
+                    f"{getattr(shadow, 'dtype', None)} "
+                    f"{tuple(getattr(shadow, 'shape', ()))}"
+                )
+        elif weight is None or getattr(weight, "dtype", None) != torch.bfloat16:
+            raise ValueError(
+                "Route C requires attn.wo_a.weight to stay BF16 for the MemT read "
+                f"projection (layer {layer} has {getattr(weight, 'dtype', None)}); "
+                "keep wo_a BF16 or supply a BF16 shadow (native FP8/A5 MXFP8 wo_a)"
+            )
         attentions[layer] = attn
     return attentions
 
@@ -203,9 +265,11 @@ def install_native_memory(
     memory_config: DeepSeekMemoryConfig | None = None,
     memory_tensors: dict[str, torch.Tensor] | None = None,
     memory_dir=None,
+    wo_a_bf16=None,
     max_sessions_per_rank: int = 1,
     max_inflight_commits_per_rank: int = 1,
     runtime: MemoryRuntime | None = None,
+    runtime_factory=None,
 ) -> MemoryInstallation:
     """Mount BF16 memory blocks/hooks on an already-constructed native model.
 
@@ -216,7 +280,15 @@ def install_native_memory(
     the original HF key namespace) or from ``memory_dir`` produced by the
     route-C converter; exactly one must be supplied.  Pass ``runtime`` to reuse
     an existing :class:`StatePool`/``MemoryRuntime`` (the HTTP control plane
-    creates sessions in the same pool).
+    creates sessions in the same pool), or ``runtime_factory(pool)`` to build a
+    subclass such as the verification-only ``AutoSessionRuntime``.
+
+    ``wo_a_bf16`` optionally maps memory-layer -> BF16 ``[G*R, H*D/G]`` tensor.
+    It is used when the native backbone keeps a quantized (FP8/MXFP8) ``wo_a``
+    (e.g. the official DSV4-0731 checkpoint on A5); the tensor is normally the
+    dequantized checkpoint weight captured by the route-C wrapper during
+    ``load_weights``.  Layers without a shadow still require a BF16
+    ``attn.wo_a.weight``.
     """
     if getattr(model, "_memt_forward_wrapped", False):
         raise RuntimeError("MemT memory is already installed on this model")
@@ -233,14 +305,13 @@ def install_native_memory(
                 "memory_config or a model.config containing the 'memt' block is required"
             )
         memory_config = parse_native_memory_config(native_config)
-    attentions = _validate_mount_targets(model, memory_config)
+    wo_a_bf16 = dict(wo_a_bf16 or {})
+    attentions = _validate_mount_targets(model, memory_config, wo_a_bf16)
     first_attention = attentions[memory_config.layers[0]]
     weight = getattr(first_attention.wo_a, "weight", None)
-    if weight is None or getattr(weight, "dtype", None) != torch.bfloat16:
+    if weight is None:
         raise ValueError(
-            "Route C requires attn.wo_a.weight to stay BF16 for the MemT read "
-            "projection; do not quantize wo_a (set SGLANG_OPT_FP8_WO_A_GEMM=False "
-            "or exclude it in the modelslim description)"
+            "Native attention wo_a has no weight tensor; cannot locate the device"
         )
     device = weight.device
     blocks = build_memory_blocks(memory_config, device=device)
@@ -252,7 +323,19 @@ def install_native_memory(
             max_inflight_commits_per_rank=max_inflight_commits_per_rank,
             device=device,
         )
-        runtime = MemoryRuntime(pool)
+        runtime = (runtime_factory or MemoryRuntime)(pool)
+    # A shadow owns the BF16 read-projection weight; attach it as a non-persistent
+    # buffer on the native attention so the existing hook can view it exactly as
+    # ``wo_a.weight``.  (The native quantized wo_a stays untouched for attention.)
+    for layer, shadow in wo_a_bf16.items():
+        attn = attentions.get(layer)
+        if attn is None:
+            continue
+        attn.register_buffer(
+            "memt_wo_a_bf16",
+            shadow.detach().to(device=device, dtype=torch.bfloat16).contiguous(),
+            persistent=False,
+        )
     model.memt_runtime = runtime
     hooks = DeepSeekMemoryHooks(model, blocks)
     model._memory_hooks = hooks

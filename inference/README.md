@@ -560,3 +560,7 @@ Original package code is licensed under the [PolyForm Noncommercial License 1.0.
 | Vendored flash-linear-attention 0.5.2 subset (`memt_sglang/_vendor/fla`) | [MIT](memt_sglang/_vendor/fla/FLA_LICENSE), copyright 2023–2026 Songlin Yang, Yu Zhang and Zhiyuan Li. |
 
 SGLang, PyTorch, Transformers, FlashInfer and sglang-kernel are installed dependencies governed by their own licenses. Model weights, tokenizer assets and chat templates are distributed separately under the terms provided with those releases. The repository's paper license does not apply to this software package.
+
+## Route C: native DeepSeek-V4 backbone + BF16 memory (Ascend A5)
+
+Route C mounts the MemT memory module on SGLang's native `DeepseekV4ForCausalLM` without modifying SGLang source: `SGLANG_EXTERNAL_MODEL_PACKAGE=memt_sglang.route_c.models`. It supports a native low-precision checkpoint with a BF16 shadow for a quantized `wo_a` (C-a) and an online-name-mapped MemT BF16 checkpoint with `--quantization mxfp8` (C-b). See [README_ROUTE_C.md](README_ROUTE_C.md) and [start_memt_route_c_npu.sh](start_memt_route_c_npu.sh).

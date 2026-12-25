@@ -541,3 +541,7 @@ Checkpoint 的 `config.json` 用以下字段标识模型：
 | 随包提供的 flash-linear-attention 0.5.2 源码子集（`memt_sglang/_vendor/fla`） | [MIT](memt_sglang/_vendor/fla/FLA_LICENSE)，版权归 2023–2026 Songlin Yang、Yu Zhang 和 Zhiyuan Li 所有。 |
 
 SGLang、PyTorch、Transformers、FlashInfer 和 sglang-kernel 为安装依赖，遵循各自的许可证。模型权重、tokenizer 文件和 chat template 单独分发，遵循相应发布物提供的条款。仓库的论文许可证不适用于本软件包。
+
+## 路线 C：原生 DeepSeek-V4 backbone + BF16 memory（Ascend A5）
+
+路线 C 通过 `SGLANG_EXTERNAL_MODEL_PACKAGE=memt_sglang.route_c.models` 把 MemT 记忆模块挂到 SGLang 原生 `DeepseekV4ForCausalLM` 上，不修改 SGLang 源码；支持原生低精度 checkpoint + 量化 `wo_a` 的 BF16 shadow（C-a）以及 MemT BF16 权重在线映射 + `--quantization mxfp8`（C-b）。见 [README_ROUTE_C.md](README_ROUTE_C.md) 与 [start_memt_route_c_npu.sh](start_memt_route_c_npu.sh)。

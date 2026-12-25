@@ -56,7 +56,16 @@ class DeepSeekMemoryHooks(MemoryHooks):
             )
             if not active and not self.graph_enabled and not capturing:
                 return
-            hidden = kwargs["x"]
+            # SGLang's non-CUDA (NPU) decoder layers call self_attn with a
+            # keyword ``x=``; a positional call is accepted too so the hook is
+            # not tied to one call site.
+            hidden = kwargs.get("x") if kwargs else None
+            if hidden is None and positional:
+                hidden = positional[0]
+            if hidden is None:
+                raise RuntimeError(
+                    "MemT attention hook requires the hidden-state input 'x'"
+                )
             if len(hidden) == 0:
                 return
             output = hidden.new_empty((len(hidden), attn.memt.value_dim))
@@ -74,7 +83,13 @@ class DeepSeekMemoryHooks(MemoryHooks):
             # Attention TP is 1: no head slicing and no collective on memory.
             memory = memory.view(len(hidden), attn.n_heads, attn.head_dim)
             memory = memory.reshape(len(hidden), attn.n_local_groups, -1)
-            weight = attn.wo_a.weight.view(attn.n_local_groups, attn.o_lora_rank, -1)
+            # Route C: a native FP8/MXFP8 ``wo_a`` keeps its quantized weight for
+            # the attention projection; the memory read uses the BF16 shadow of
+            # the same (dequantized) checkpoint matrix attached by the adapter.
+            weight = getattr(attn, "memt_wo_a_bf16", None)
+            if weight is None:
+                weight = attn.wo_a.weight
+            weight = weight.view(attn.n_local_groups, attn.o_lora_rank, -1)
             if memory.device.type == "npu":
                 # Explicit grouped bmm avoids relying on an Inductor/einsum
                 # decomposition on Ascend; it is algebraically identical to
