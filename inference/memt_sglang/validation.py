@@ -62,7 +62,7 @@ MODEL_SERVER_VALUES = {
     },
     "memt-flash": {
         "enable_dp_attention": (True,),
-        "kv_cache_dtype": ("auto", "fp8_e4m3"),
+        "kv_cache_dtype": ("auto", "fp8_e4m3", "bfloat16"),
     },
 }
 DETERMINISTIC_SERVER_VALUES = {
